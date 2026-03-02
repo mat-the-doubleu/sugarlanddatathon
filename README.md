@@ -8,7 +8,7 @@
 
 ## 🎯 The Concept
 
-This project applies **epidemiological surveillance logic** — specifically the methodology behind the [Houston Wastewater Epidemiology Dashboard](https://houstonwastewater.org/) (City of Houston × Rice University × Houston Health Department) — to Sugar Land's open operational data.
+This project applies **epidemiological surveillance logic** — specifically the methodology behind the [Houston Wastewater Epidemiology Dashboard](https://covidwwtp.spatialstudieslab.org/?page=page_0&views=view_32) (City of Houston × Rice University × Houston Health Department) — to Sugar Land's open operational data.
 
 Instead of measuring viral RNA concentrations, we measure **operational loads**:
 
@@ -112,4 +112,4 @@ sugar-land-usi-dashboard/
 - More integrated features into the geographical map to portray spatiotemporal trends in visual manner
 - Possible current results/takeaways for actionable insights for policymakers
 
-*Inspired by the [Houston Wastewater Epidemiology Dashboard](https://houstonwastewater.org/) — City of Houston × Rice University × Houston Health Department*
+*Inspired by the [Houston Wastewater Epidemiology Dashboard](https://github.com/hou-wastewater-epi-org/school-wastewater-surveillance) — City of Houston × Rice University × Houston Health Department*
