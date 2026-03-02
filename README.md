@@ -2,7 +2,7 @@
 
 **Live Demo:** https://matthewchen3241.shinyapps.io/sugar-land-surveillance/
 
-> *"If wastewater surveillance detects viral signals before clinical cases spike, what municipal datasets can act as complementary early-warning signals of community strain?"*
+> *"If wastewater surveillance detects viral signals before clinical cases spike, what municipal datasets can act as complementary early-warning signals of community strain on public services?"*
 
 ---
 
