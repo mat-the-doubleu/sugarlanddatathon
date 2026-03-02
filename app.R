@@ -429,7 +429,7 @@ ui <- dashboardPage(
   dashboardHeader(
     title = span(
       style = "font-size: 16px;",
-      icon("virus"), " Sugar Land Operational Surveillance"
+      "Sugar Land City Operations Dashboard"
     ),
     titleWidth = 450
   ),
@@ -447,42 +447,28 @@ ui <- dashboardPage(
         "audience",
         label   = NULL,
         choices = c(
-          "&#x1F3E0;  Resident"         = "resident",
-          "&#x1F4BC;  Business Owner"   = "business",
-          "&#x1F6A8;  City Staff / EM"  = "staff"
+          "Resident"         = "resident",
+          "Business Owner"   = "business",
+          "City Staff / Emergency Mgmt"  = "staff"
         ),
         selected = "staff",
         width    = "100%"
-      ) %>% tagAppendAttributes(style = "color:#c5d2db; font-size:13px;")
+      )
     ),
 
     sidebarMenu(
       id = "tabs",
       # -- Core view
-      menuItem("Dashboard",          tabName = "usi",
-               icon = icon("tachometer-alt"),
-               badgeLabel = "START HERE", badgeColor = "red"),
-      menuItem("Incident Map",        tabName = "map",
-               icon = icon("map-marked-alt")),
-      # -- Trends
-      menuItem("Trends & Signals",    tabName = "epicurve",
-               icon = icon("chart-area")),
-      menuItem("Surge Detection",     tabName = "surge",
-               icon = icon("exclamation-triangle")),
-      # -- Detail
-      menuItem("Hospital Offload",    tabName = "hospital",
-               icon = icon("hospital")),
-      menuItem("Infrastructure Load", tabName = "infra",
-               icon = icon("wrench")),
-      menuItem("Station Hotspots",    tabName = "spatial",
-               icon = icon("fire")),
-      # -- Deep-dive
-      menuItem("Correlation Lab",     tabName = "correlation",
-               icon = icon("project-diagram")),
-      menuItem("Data Explorer",       tabName = "explorer",
-               icon = icon("database")),
-      menuItem("About / Methods",     tabName = "about",
-               icon = icon("info-circle"))
+      menuItem("Dashboard (Summary)",          tabName = "usi"),
+      menuItem("EMS & Hospital Map",        tabName = "map"),
+      menuItem("Trends: Daily & Weekly Volume",    tabName = "epicurve"),
+      menuItem("Surge Detection (Weekly)",     tabName = "surge"),
+      menuItem("Hospital Offload Delays",    tabName = "hospital"),
+      menuItem("Infrastructure Requests", tabName = "infra"),
+      menuItem("Station & ZIP Hotspots",    tabName = "spatial"),
+      menuItem("Signal Correlation Analysis",     tabName = "correlation"),
+      menuItem("Raw Data Explorer",       tabName = "explorer"),
+      menuItem("About & Data Sources",     tabName = "about")
     ),
 
     hr(),
@@ -506,6 +492,27 @@ ui <- dashboardPage(
   dashboardBody(
 
     tags$head(tags$style(HTML("
+      /* ---- Floating summary panel ---- */
+      #floating-summary {
+        position: fixed;
+        top: 70px;
+        right: 30px;
+        z-index: 9999;
+        background: #f8f9fa;
+        border: 2px solid #bfc9d1;
+        border-radius: 12px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+        padding: 18px 22px 12px 22px;
+        min-width: 320px;
+        max-width: 370px;
+        font-size: 13.5px;
+        color: #1a2530;
+      }
+      #floating-summary h4 {
+        margin-top: 0; font-size: 15px; font-weight: 700; color: #2c3e50;
+      }
+      #floating-summary ul { margin: 8px 0 0 0; padding-left: 18px; }
+      #floating-summary li { margin-bottom: 3px; }
       /* ---- Accessibility: base font size & body ---- */
       body, .content-wrapper, .box, .small-box {
         font-size: 14px;
@@ -641,6 +648,9 @@ ui <- dashboardPage(
         tabName = "usi",
 
         # Audience-specific intro panel
+        fluidRow(
+          column(12, div(id = "floating-summary", uiOutput("summary_status")))
+        ),
         fluidRow(uiOutput("audience_view")),
 
         fluidRow(
@@ -654,8 +664,8 @@ ui <- dashboardPage(
         fluidRow(
           column(12,
             div(style = "margin: 0 0 15px 0;",
-              h4(style = "margin: 5px 15px 10px; color: #2c3e50; font-weight:700;",
-                 "&#x1F4CA; What does this mean for Sugar Land?" |> HTML()),
+                h4(style = "margin: 5px 15px 10px; color: #2c3e50; font-weight:700;",
+                  "Key City Operations Metrics"),
               fluidRow(
                 column(3, uiOutput("ic_incidents")),
                 column(3, uiOutput("ic_offload")),
@@ -716,24 +726,9 @@ ui <- dashboardPage(
 
         fluidRow(
           div(class = "epi-note",
-            HTML("
-              <h4>&#x1F4C8; Epidemic Curve &mdash; Daily Incident Histogram</h4>
-              <p>In epidemiology, the <b>epidemic curve</b> (epi curve)
-              is the foundational visualization: a histogram of cases
-              over time that reveals the shape of an outbreak&mdash;is it
-              accelerating, peaking, or declining? Here we apply the
-              same concept to <b>daily EMS incident volume</b>.
-              A 7-day rolling average smooths noise, while the stacked
-              bars reveal the mix of call types&mdash;analogous to
-              tracking viral variants within total case counts.</p>
-              <p>Below: <b>Operational Reproduction Rate (Ro)</b>&mdash;
-              the week-over-week growth ratio. Like the epidemiological
-              <em>R</em>-number, values &gt;1.0 mean demand is
-              <b>growing</b>; &lt;1.0 means it is <b>contracting</b>.
-              Sustained Ro &gt; 1.0 = a ramp toward operational
-              surge.</p>
-            "))
-        ),
+            HTML("<h4>Daily EMS Incident Volume and Trends</h4>
+              <p>This chart shows the number of EMS incidents per day in Sugar Land. Use it to spot spikes, trends, and seasonal patterns in emergency demand. The 7-day average smooths out daily noise. The lower chart shows the week-over-week growth rate: values above 1.0 mean demand is increasing, below 1.0 means it's falling.</p>")
+        )),
 
         fluidRow(
           box(title = "Operational Epi Curve (Daily Incidents by Type)",
@@ -763,21 +758,9 @@ ui <- dashboardPage(
 
         fluidRow(
           div(class = "epi-note",
-            HTML("
-              <h4>&#x1F5FA; Operational Surveillance Map</h4>
-              <p>Just as wastewater surveillance maps viral loads to
-              <b>specific treatment-plant catchment areas</b>, this map
-              overlays the operational load on Sugar Land's geography.
-              Fire stations function as 'sampling sites'; their
-              incident volumes and strain scores reveal which
-              neighborhoods are experiencing disproportionate demand&mdash;
-              potential 'hotspot zones' analogous to high-viral-load
-              sewersheds.</p>
-              <p><b>Interact:</b> Click stations for detail. Circle
-              size = incident volume. Color = strain level. Blue
-              markers = hospitals.</p>
-            "))
-        ),
+            HTML("<h4>EMS and Hospital Activity Map</h4>
+              <p>This map shows the locations and activity levels of Sugar Land fire stations and hospitals. Circle size = incident volume. Color = strain level. Click a station for details. Use this to identify which areas are experiencing the most emergency activity and where resources may be needed.</p>")
+        )),
 
         fluidRow(
           box(title = "Sugar Land Operational Surveillance Map",
@@ -803,17 +786,9 @@ ui <- dashboardPage(
 
         fluidRow(
           div(class = "epi-note",
-            HTML("
-              <h4>&#x1F4CA; Signal Decomposition</h4>
-              <p>Like monitoring different viral markers (RNA
-              concentrations, variant prevalence, positivity rates),
-              each component signal tells a different story about
-              community strain. <b>Divergence between signals can
-              reveal where the system is stressed</b>&mdash;e.g.,
-              response times rising while incident volume is flat
-              suggests capacity saturation, not demand change.</p>
-            "))
-        ),
+            HTML("<h4>Component Signals Breakdown</h4>
+              <p>See how each component (incident volume, response time, hospital offload) contributes to overall system strain. Divergence between signals can reveal bottlenecks or capacity issues.</p>")
+        )),
 
         fluidRow(
           box(title = "EMS Incident Load (Weight: 0.40)",
@@ -853,15 +828,9 @@ ui <- dashboardPage(
 
         fluidRow(
           div(class = "epi-note",
-            HTML("
-              <h4>&#x1F525; Operational Hotspot Analysis</h4>
-              <p>Which 'sampling sites' (fire stations) show the highest
-              strain, and when? This heatmap is the operational
-              equivalent of a <b>wastewater surveillance heatmap</b>
-              showing viral concentrations across treatment plants
-              over time.</p>
-            "))
-        ),
+            HTML("<h4>Station and ZIP Hotspot Analysis</h4>
+              <p>This heatmap shows which fire stations and ZIP codes have the highest operational strain and when. Use it to identify persistent hotspots and target interventions.</p>")
+        )),
 
         fluidRow(
           box(title = "Station-Level Strain Heatmap (Monthly)",
@@ -891,18 +860,9 @@ ui <- dashboardPage(
 
         fluidRow(
           div(class = "epi-note",
-            HTML("
-              <h4>&#x26A1; Surge Detection (Statistical Process Control)</h4>
-              <p>Using a rolling 4-week baseline, this algorithm
-              identifies weeks where incident volume exceeds
-              2&sigma; from the moving average&mdash;the same
-              statistical framework epidemiologists use for
-              <b>aberration detection</b> in syndromic surveillance
-              (e.g., CDC's EARS algorithm). A flagged week is an
-              'operational outbreak signal' warranting
-              investigation.</p>
-            "))
-        ),
+            HTML("<h4>Surge Detection (Weekly)</h4>
+              <p>This tool flags weeks where incident volume is unusually high compared to the recent baseline. Use it to spot operational surges that may require immediate action.</p>")
+        )),
 
         fluidRow(
           valueBoxOutput("vb_total_surges", width = 4),
@@ -934,17 +894,9 @@ ui <- dashboardPage(
 
         fluidRow(
           div(class = "epi-note",
-            HTML("
-              <h4>&#x1F3E5; Hospital Offload &mdash; Downstream Capacity</h4>
-              <p>Hospital offload time is the <b>last mile</b> of
-              emergency response: the delay between ambulance arrival
-              and patient handoff. Prolonged offloads pull ambulances
-              out of service, creating a cascade effect. This is
-              analogous to <b>testing turnaround time</b> in a
-              pandemic&mdash;a bottleneck that degrades the entire
-              surveillance pipeline.</p>
-            "))
-        ),
+            HTML("<h4>Hospital Offload Delays</h4>
+              <p>Shows how long ambulances are waiting at hospitals before they can return to service. Prolonged offloads reduce EMS availability citywide. Use this to monitor and address bottlenecks at specific hospitals.</p>")
+        )),
 
         fluidRow(
           box(title = "Offload Time Distribution",
@@ -977,19 +929,9 @@ ui <- dashboardPage(
 
         fluidRow(
           div(class = "epi-note",
-            HTML("
-              <h4>&#x1F527; Infrastructure Strain Signals</h4>
-              <p>Water-utility service requests and calls for service
-              provide a proxy for <b>infrastructure-level community
-              strain</b>. In the wastewater epidemiology analogy,
-              these are like monitoring <b>flow rates and turbidity
-              </b> alongside viral concentration&mdash;contextual
-              signals that help differentiate a true viral surge from
-              a dilution artifact. A spike in sewer complaints
-              alongside rising EMS demand may confirm systemic
-              stress rather than random variation.</p>
-            "))
-        ),
+            HTML("<h4>Infrastructure Requests and Service Calls</h4>
+              <p>Shows patterns in water utility requests and calls for service. Use this to monitor infrastructure stress and coordinate with emergency response.</p>")
+        )),
 
         fluidRow(
           box(title = "Water Utility Requests by Type",
@@ -1022,18 +964,9 @@ ui <- dashboardPage(
 
         fluidRow(
           div(class = "epi-note",
-            HTML("
-              <h4>&#x1F517; Cross-Signal Correlation Lab</h4>
-              <p>In wastewater epidemiology, analysts look for
-              <b>leading/lagging relationships</b> between viral
-              markers and clinical case counts. Here we examine
-              whether operational signals are correlated&mdash;a
-              prerequisite for building a <b>predictive early-warning
-              model</b>. If EMS load <em>leads</em> response-time
-              degradation by 1-2 months, the system has a built-in
-              early-warning window.</p>
-            "))
-        ),
+            HTML("<h4>Signal Correlation Analysis</h4>
+              <p>Explore how different operational signals (EMS load, response time, offload delay) relate to each other. Use this to identify leading indicators and build predictive models for early warning.</p>")
+        )),
 
         fluidRow(
           box(title = "Monthly Signal Correlation Matrix",
@@ -1086,181 +1019,33 @@ ui <- dashboardPage(
 
         fluidRow(
           box(
-            title = "Methodology & Concept", width = 12,
+            title = "About This Dashboard & Data Sources", width = 12,
             status = "primary", solidHeader = TRUE,
-            HTML("
-              <h3>Municipal Operational Surveillance Prototype</h3>
-              <h4><em>Inspired by Wastewater Epidemiology</em></h4>
+            HTML("<h3>About the Sugar Land City Operations Dashboard</h3>
               <hr>
-
-              <h4>The Vision</h4>
-              <p>This project was born from a fascination with the
-              <b>Houston Wastewater Epidemiology dashboard</b>&mdash;a
-              collaboration between the City of Houston, Rice University,
-              and the Houston Health Department. While viral RNA in sewers
-              is a brilliant 'invisible' signal, the 'visible' signals of
-              community strain are often hiding in plain sight within
-              municipal datasets.</p>
-
-              <p>This prototype explores whether we can use operational
-              'loads' (EMS calls, response delays, hospital offloads)
-              the same way epidemiologists use viral loads:
-              <b>to detect surges before they become crises.</b></p>
-
-              <hr>
-
-              <h4>The Solution &mdash; Urban Strain Index (USI)</h4>
-              <p>Instead of viewing 911 calls or utility requests as
-              isolated incidents, this project integrates them into a
-              <b>Composite Urban Strain Index</b>. The model:</p>
-              <ol>
-                <li><b>Normalizes</b> each signal against its historical
-                    baseline using z-scores (just as viral concentrations
-                    are compared against baseline levels)</li>
-                <li><b>Weights</b> the components by epidemiological
-                    significance</li>
-                <li><b>Composites</b> them into a single risk score</li>
-                <li><b>Applies threshold-based classification</b>
-                    (Normal/Elevated/High/Critical)</li>
-              </ol>
-
-              <table class='table table-bordered table-striped'>
-                <thead>
-                  <tr>
-                    <th>Component</th>
-                    <th>Weight</th>
-                    <th>Epidemiological Analogy</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td>EMS Incident Load</td>
-                    <td>0.40</td>
-                    <td>Total viral copies (demand volume)</td>
-                  </tr>
-                  <tr>
-                    <td>Response Time Strain</td>
-                    <td>0.35</td>
-                    <td>Processing delay (capacity saturation)</td>
-                  </tr>
-                  <tr>
-                    <td>Hospital Offload Delay</td>
-                    <td>0.25</td>
-                    <td>Downstream processing (hospital absorption)</td>
-                  </tr>
-                </tbody>
-              </table>
-
-              <h4>Key Innovations</h4>
+              <h4>Purpose</h4>
+              <p>This dashboard provides a unified, data-driven view of operational strain on Sugar Land's emergency and infrastructure services. It is designed for residents, business owners, and city staff to monitor system status, spot trends, and support resource planning.</p>
+              <h4>Data Sources Used</h4>
               <ul>
-                <li><b>Epidemic Curve for Operations:</b> Daily incident
-                    histogram styled as a classic epi curve, revealing
-                    outbreak-like demand surges</li>
-                <li><b>Operational Ro (Reproduction Rate):</b> Week-over-
-                    week growth ratio analogous to the epidemiological R
-                    number&mdash;values &gt;1.0 signal compounding demand</li>
-                <li><b>Spatial Surveillance Map:</b> Fire stations as
-                    'sewershed sampling sites'&mdash;mapping operational
-                    load geographically to identify hotspot zones</li>
-                <li><b>Surge Detection via SPC:</b> Statistical process
-                    control (rolling z-score) for automated outbreak
-                    flagging, inspired by CDC's EARS algorithm</li>
+                <li><b>EMS Average Response Times</b> (monthly, Jan 2023–Nov 2025)</li>
+                <li><b>Emergency Services Incident Calls</b> (~25,000, Jan 2023–Sep 2024)</li>
+                <li><b>Hospital Offload Times</b> (~4,500, 2023)</li>
+                <li><b>Calls for Service</b> (~4,200, Dec 2023)</li>
+                <li><b>Water Utility Service Requests</b> (~1,500, Oct 2023)</li>
+                <li><b>NAC/RAC Activity Center Boundaries</b> (14 zones)</li>
               </ul>
-
-              <h4>Risk Thresholds</h4>
-              <table class='table table-bordered'>
-                <thead>
-                  <tr><th>Level</th><th>USI Range</th>
-                      <th>Interpretation</th><th>Action</th></tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td><span style='color:#27ae60'>&#9679;</span>
-                        Normal</td>
-                    <td>&lt; 0</td>
-                    <td>Below historical average</td>
-                    <td>Routine operations</td>
-                  </tr>
-                  <tr>
-                    <td><span style='color:#f1c40f'>&#9679;</span>
-                        Elevated</td>
-                    <td>0 &ndash; 0.75</td>
-                    <td>Above average</td>
-                    <td>Monitor trends closely</td>
-                  </tr>
-                  <tr>
-                    <td><span style='color:#e67e22'>&#9679;</span>
-                        High</td>
-                    <td>0.75 &ndash; 1.5</td>
-                    <td>Significant strain</td>
-                    <td>Prepare surge resources</td>
-                  </tr>
-                  <tr>
-                    <td><span style='color:#e74c3c'>&#9679;</span>
-                        Critical</td>
-                    <td>&gt; 1.5</td>
-                    <td>Surge conditions</td>
-                    <td>Activate contingency plan</td>
-                  </tr>
-                </tbody>
-              </table>
-
-              <hr>
-
-              <h4>The Benefit</h4>
-              <p>The primary beneficiaries are <b>Emergency Management
-              Directors</b> and <b>Public Health Officials</b>. By
-              applying surveillance logic to operational data, Sugar Land
-              can shift from a reactive 'respond-as-they-call' posture
-              to a proactive 'surge-ready' posture&mdash;identifying
-              exactly which neighborhoods are experiencing a 'viral-like'
-              spread of operational demand and allocating resources
-              before the system breaks.</p>
-
-              <hr>
-
-              <h4>Data Sources (Sugar Land Open Data)</h4>
+              <h4>How Real-Time Data Could Work</h4>
+              <p>Real-time data access would require direct API integration with city, hospital, or state systems. This is feasible for weather, traffic, and some health feeds, but most city operational data is only available monthly or quarterly. If real-time feeds become available, this dashboard can be extended to poll APIs and update live.</p>
+              <h4>Non-Real-Time Datasets That Add Value</h4>
               <ul>
-                <li><b>Emergency Services Incident Calls</b> &mdash;
-                    Jan 2023 &ndash; Sep 2024 (~25,000 records)</li>
-                <li><b>EMS Average Response Times</b> &mdash;
-                    Jan 2023 &ndash; Nov 2025 (monthly)</li>
-                <li><b>Hospital Offload Times</b> &mdash;
-                    2023 (~4,500 records)</li>
-                <li><b>Calls for Service</b> &mdash;
-                    Dec 2023 (~4,200 records)</li>
-                <li><b>Water Utility Service Requests</b> &mdash;
-                    Oct 2023 (~1,500 records)</li>
-                <li><b>NAC/RAC Activity Center Boundaries</b> &mdash;
-                    14 zones</li>
+                <li>Multi-year police incident reports</li>
+                <li>Building permits and code enforcement</li>
+                <li>Census/ACS population for normalization</li>
+                <li>School absenteeism (if available)</li>
+                <li>311 non-emergency requests</li>
               </ul>
-
-              <h4>Recommended Additional Datasets</h4>
-              <ol>
-                <li><b>Crime / Police Incident Reports (multi-year)</b>
-                    &mdash; extends CFS for temporal depth</li>
-                <li><b>Building Permits &amp; Development Activity</b>
-                    &mdash; population-growth pressure indicator</li>
-                <li><b>Code Enforcement Complaints</b> &mdash;
-                    infrastructure-decay proxy signal</li>
-                <li><b>Census Tract Population (ACS)</b> &mdash;
-                    per-capita normalization of rates</li>
-                <li><b>Traffic Volume / Counts</b> &mdash; mobility
-                    stress correlated with MVA frequency</li>
-                <li><b>311 / Non-Emergency Service Requests</b> &mdash;
-                    broad community demand signal</li>
-                <li><b>Flu / COVID Surveillance (TX DSHS)</b> &mdash;
-                    direct health signal for cross-correlation</li>
-                <li><b>Weather Data (NOAA)</b> &mdash;
-                    environmental stressor overlay (heat &rarr; EMS)</li>
-              </ol>
-
               <hr>
-              <p><em>Built with R Shiny &bull; Data from Sugar Land, TX
-              Open Data Portal &bull; Concept inspired by Houston
-              Wastewater Epidemiology (City of Houston &times; Rice
-              University &times; Houston Health Dept.)</em></p>
-            ")
+              <p><em>Built with R Shiny. Data from Sugar Land, TX Open Data Portal.</em></p>")
           )
         )
       )
@@ -1283,33 +1068,14 @@ server <- function(input, output, session) {
     latest <- tail(usi_data %>% filter(!is.na(USI)), 1)
     level  <- as.character(latest$risk_level)
     usi_v  <- round(latest$USI, 2)
-
-    status_tag <- switch(level,
-      "Normal"   = "<span class='tag tag-green'>&#x2705; Normal</span>",
-      "Elevated" = "<span class='tag tag-yellow'>&#x26A0; Elevated</span>",
-      "High"     = "<span class='tag tag-red'>&#x1F7E0; High Strain</span>",
-      "<span class='tag tag-red'>&#x1F534; CRITICAL</span>"
-    )
-
     if (aud == "resident") {
       div(class = "persona-card persona-resident",
         HTML(paste0(
-          "<h3>&#x1F3E0; For Residents</h3>",
-          "<p class='pq'>Is emergency help coming fast enough in Sugar Land?</p>",
-          "<p>Right now, the city's emergency system is rated: ", status_tag,
-          " (USI = ", usi_v, "). The <b>average EMS response time is ",
-          impact_avg_response, " minutes</b>. For cardiac arrest, every minute",
-          " without treatment reduces survival chances by ~10%.</p>",
-          "<p>During the busiest recorded month, response time reached ",
-          "<b>", impact_peak_response, " minutes</b> &mdash; ",
-          round(impact_peak_response - impact_avg_response, 1),
-          " minutes slower than average. Trend next month: <b>",
-          forecast_direction, " (forecast USI ", forecast_next_usi, 
-          ", ", forecast_next_risk, ")</b>.</p>",
-          "<p><b>What you can do:</b> Know your nearest fire station.",
-          " If you call 911 and the line is busy, ambulances near you",
-          " may already be at a hospital. In a life-threatening emergency,",
-          " don't wait &mdash; have a neighbor drive you if response is delayed.</p>"
+          "<h3>Resident View</h3>",
+          "<p class='pq'>How fast is emergency help arriving in Sugar Land?</p>",
+          "<p>Current system status: <b>", level, "</b> (USI = ", usi_v, "). Average EMS response time: <b>",
+          impact_avg_response, " minutes</b>. Busiest month: ", impact_peak_response, " min.</p>",
+          "<p>What you can do: Know your nearest fire station. If 911 is delayed, consider alternate transport in a life-threatening emergency.</p>"
         ))
       )
     } else if (aud == "business") {
@@ -1318,50 +1084,43 @@ server <- function(input, output, session) {
         format(zip_transport$transports[1], big.mark = ",") else "N/A"
       div(class = "persona-card persona-business",
         HTML(paste0(
-          "<h3>&#x1F4BC; For Business Owners</h3>",
-          "<p class='pq'>How does city infrastructure strain affect operations in my area?</p>",
-          "<p>Current system status: ", status_tag, " (USI = ", usi_v, ").",
-          " High strain periods correlate with longer emergency response",
-          " windows and higher rates of infrastructure service requests.",
-          " The most transport-heavy ZIP in the dataset is <b>", top_zip,
-          "</b> with ", top_zip_n, " ambulance transports.</p>",
-          "<p>The city's infrastructure logged <b>",
-          format(nrow(water_util), big.mark = ','),
-          " water/utility service requests</b> in the tracked period.",
-          " Surge periods mean city crews are stretched across emergency",
-          " calls <i>and</i> infrastructure maintenance simultaneously.</p>",
-          "<p><b>Planning tip:</b> The system tends to peak in summer months",
-          " (heat + storms). If your business depends on city response",
-          " (water, roads, emergency services), schedule critical operations",
-          " outside historically high-strain windows. See the",
-          " <b>Infrastructure Load</b> tab for monthly patterns.</p>"
+          "<h3>Business Owner View</h3>",
+          "<p class='pq'>How does city strain affect my operations?</p>",
+          "<p>Current status: <b>", level, "</b> (USI = ", usi_v, "). Most transports: ZIP ", top_zip, " (", top_zip_n, ").</p>",
+          "<p>Plan critical operations outside high-strain months. See Infrastructure tab for patterns.</p>"
         ))
       )
     } else {
       div(class = "persona-card persona-staff",
         HTML(paste0(
-          "<h3>&#x1F6A8; For City Staff &amp; Emergency Managers</h3>",
-          "<p class='pq'>Where should we focus resources, and when is a surge coming?</p>",
-          "<p>Current USI: <b>", usi_v, "</b> &mdash; ", status_tag,
-          ". Trend: <b>", forecast_direction,
-          "</b>. Next-month forecast: USI <b>", forecast_next_usi,
-          "</b> (<b>", forecast_next_risk, "</b>).</p>",
-          "<p>Key bottlenecks identified in this dataset:<br>",
-          "&bull; <b>", impact_excess_offload_hrs,
-          " ambulance-hours lost</b> to hospital offload delays above the 20-min",
-          " NAEMSP benchmark &mdash; that is capacity removed from the field.<br>",
-          "&bull; <b>", impact_surge_weeks, " surge weeks</b> (",
-          round(100 * impact_surge_weeks / impact_total_weeks), "%) hit the",
-          " 2&#x03C3; threshold with <i>no early warning</i> from any existing system.<br>",
-          "&bull; Busiest station: <b>", impact_top_station$station_label[1],
-          "</b> with ", format(impact_top_station$total_incidents[1], big.mark = ','),
-          " incidents.</p>",
-          "<p>Scroll down for the recommended action for the current risk level.",
-          " See <b>Surge Detection</b> for the full statistical process control",
-          " analysis, and <b>Correlation Lab</b> for cross-signal dependencies.</p>"
+          "<h3>City Staff / Emergency Management View</h3>",
+          "<p class='pq'>Where are the bottlenecks and when is a surge likely?</p>",
+          "<p>Current USI: <b>", usi_v, "</b> (", level, "). Next-month forecast: ", forecast_next_usi, " (", forecast_next_risk, ").</p>",
+          "<p>Ambulance-hours lost to offload delays: <b>", impact_excess_offload_hrs, "</b>. Surge weeks: <b>", impact_surge_weeks, "</b>. Busiest station: <b>", impact_top_station$station_label[1], "</b> (", format(impact_top_station$total_incidents[1], big.mark = ','), ").</p>"
         ))
       )
     }
+  })
+
+  # Floating summary status panel
+  output$summary_status <- renderUI({
+    latest <- tail(usi_data %>% filter(!is.na(USI)), 1)
+    level  <- as.character(latest$risk_level)
+    usi_v  <- round(latest$USI, 2)
+    HTML(paste0(
+      "<h4>System Status Summary</h4>",
+      "<ul>",
+      "<li><b>Current USI:</b> ", usi_v, " (", level, ")</li>",
+      "<li><b>Avg EMS response time:</b> ", impact_avg_response, " min</li>",
+      "<li><b>Avg hospital offload:</b> ", impact_avg_offload, " min</li>",
+      "<li><b>Surge weeks this year:</b> ", impact_surge_weeks, "</li>",
+      "<li><b>30-day forecast:</b> ", forecast_direction, " (USI ", forecast_next_usi, ")</li>",
+      "<li><b>Busiest station:</b> ", impact_top_station$station_label[1], "</li>",
+      "<li><b>Most transports ZIP:</b> ", if (nrow(zip_transport) > 0) zip_transport$zip_code[1] else "N/A", "</li>",
+      "</ul>",
+      "<hr style='margin:8px 0'>",
+      "<b>Data sources:</b> EMS, incident calls, hospital offload, CFS, water utility, NAC/RAC boundaries."
+    ))
   })
 
   # -- 30-Day Forecast Plot --------------------------------------------------
