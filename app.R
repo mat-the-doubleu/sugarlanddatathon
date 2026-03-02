@@ -342,6 +342,40 @@ type_monthly <- incidents %>%
   group_by(month, Incident.Type) %>%
   summarise(count = n(), .groups = "drop")
 
+# -- Pre-computed Impact Statistics ------------------------------------------
+# These drive the "Why This Matters" panel on the USI tab
+impact_total_incidents  <- nrow(incidents)
+impact_total_transports <- nrow(offload)
+
+impact_top_station <- station_totals %>%
+  filter(!is.na(station_label)) %>%
+  arrange(desc(total_incidents)) %>%
+  slice(1)
+
+impact_avg_response  <- round(mean(ems_response$response_decimal, na.rm = TRUE), 1)
+impact_peak_response <- round(max(ems_response$response_decimal, na.rm = TRUE), 1)
+
+impact_avg_offload <- round(mean(offload$offload_minutes, na.rm = TRUE), 1)
+impact_worst_hospital <- offload %>%
+  filter(!is.na(hospital)) %>%
+  group_by(hospital) %>%
+  summarise(avg = round(mean(offload_minutes, na.rm = TRUE), 1), .groups = "drop") %>%
+  slice_max(avg, n = 1)
+
+impact_surge_weeks <- sum(weekly_incidents$surge, na.rm = TRUE)
+impact_total_weeks  <- nrow(weekly_incidents)
+
+# Pct of time above baseline
+impact_pct_elevated <- round(
+  100 * sum(usi_data$USI > 0, na.rm = TRUE) / sum(!is.na(usi_data$USI))
+)
+
+# Ambulance tie-up estimate: every offload minute over 20 min "locks" the unit
+# NAEMSP benchmark is 20 min; excess time = capacity lost
+impact_excess_offload_hrs <- round(
+  sum(pmax(offload$offload_minutes - 20, 0), na.rm = TRUE) / 60
+)
+
 
 # ============================================================================
 # UI
@@ -389,17 +423,23 @@ ui <- dashboardPage(
     ),
     hr(),
     div(
-      style = "padding: 10px 15px; color: #b8c7ce; font-size: 11px; line-height: 1.6;",
-      HTML(
-        "<b style='color:#00b4d8;'>CONCEPT</b><br>
-        If wastewater surveillance detects <em>viral</em> signals,
-        can municipal datasets act as complementary
-        early-warning signals of <em>community strain</em>?<br><br>
-        <b style='color:#00b4d8;'>INSPIRED BY</b><br>
-        Houston Wastewater Epidemiology Dashboard<br>
-        <span style='font-size:10px;'>(City of Houston &times; Rice University &times;
-        Houston Health Department)</span>"
-      )
+      style = "padding: 10px 15px; color: #c5d2db; font-size: 12px; line-height: 1.7;",
+      HTML(paste0(
+        "<b style='color:#48cae4;font-size:12px;'>KEY FINDINGS</b><br>",
+        "<span style='color:#e74c3c;'>&#9679;</span> ",
+        format(impact_total_incidents, big.mark = ','),
+        " EMS incidents tracked<br>",
+        "<span style='color:#e67e22;'>&#9679;</span> ",
+        impact_surge_weeks, " surge weeks detected<br>",
+        "<span style='color:#f39c12;'>&#9679;</span> ",
+        impact_avg_offload, " min avg hospital offload<br>",
+        "<span style='color:#48cae4;'>&#9679;</span> ",
+        impact_pct_elevated, "% of months above baseline<br><br>",
+        "<b style='color:#48cae4;font-size:12px;'>INSPIRED BY</b><br>",
+        "Houston Wastewater Epidemiology Dashboard<br>",
+        "<span style='font-size:11px;color:#8fa8b8;'>",
+        "City of Houston &times; Rice Univ &times; Houston Health Dept</span>"
+      ))
     )
   ),
 
@@ -407,21 +447,86 @@ ui <- dashboardPage(
   dashboardBody(
 
     tags$head(tags$style(HTML("
-      .content-wrapper    { background: #ecf0f5; }
+      /* ---- Accessibility: base font size & body ---- */
+      body, .content-wrapper, .box, .small-box {
+        font-size: 14px;
+      }
+      .content-wrapper    { background: #eef1f5; }
       .small-box          { border-radius: 8px; }
       .box                { border-radius: 8px; border-top-width: 3px; }
+
+      /* ---- Concept callout panel ---- */
       .epi-note {
-        background: linear-gradient(135deg, #0d1b2a 0%, #1b2838 100%);
-        color: #e0e0e0; padding: 18px 22px; border-radius: 10px;
+        background: #0d1b2a;
+        color: #e8e8e8; padding: 18px 22px; border-radius: 10px;
         border-left: 5px solid #00b4d8; margin: 0 15px 15px 15px; width: 100%;
       }
-      .epi-note h4 { color: #00b4d8; margin-top: 0; font-weight: 700; }
-      .epi-note p  { margin-bottom: 6px; line-height: 1.6; }
-      .epi-note code { color: #48cae4; background: rgba(72,202,228,0.1);
-                       padding: 1px 5px; border-radius: 3px; }
-      .kpi-strip { text-align: center; padding: 10px; }
-      .kpi-strip h2 { margin: 0; font-weight: 800; }
-      .kpi-strip p  { margin: 0; font-size: 12px; color: #7f8c8d; }
+      .epi-note h4  { color: #48cae4; margin-top: 0; font-weight: 700;
+                      font-size: 16px; }
+      .epi-note p   { margin-bottom: 8px; line-height: 1.7; font-size: 13.5px; }
+      .epi-note code { color: #90e0ef; background: rgba(72,202,228,0.15);
+                       padding: 2px 6px; border-radius: 3px; font-size: 13px; }
+
+      /* ---- Impact stat cards ---- */
+      .impact-card {
+        background: #fff;
+        border: 1px solid #dce3ea;
+        border-radius: 10px;
+        padding: 18px 20px;
+        margin: 4px 0;
+        min-height: 110px;
+      }
+      .impact-card .ic-number {
+        font-size: 36px;
+        font-weight: 800;
+        line-height: 1.1;
+        color: #1a2e45;
+      }
+      .impact-card .ic-label {
+        font-size: 13px;
+        color: #5a6a7a;
+        margin-top: 4px;
+        line-height: 1.4;
+      }
+      .impact-card .ic-context {
+        font-size: 11.5px;
+        color: #8a9bab;
+        margin-top: 6px;
+        font-style: italic;
+      }
+      .impact-card.ic-warning .ic-number { color: #e67e22; }
+      .impact-card.ic-danger  .ic-number { color: #c0392b; }
+      .impact-card.ic-ok      .ic-number { color: #27ae60; }
+
+      /* ---- Recommendation box ---- */
+      .recommend-box {
+        border-radius: 10px;
+        padding: 16px 22px;
+        margin: 0 15px 15px 15px;
+        font-size: 14px;
+        line-height: 1.7;
+        width: 100%;
+      }
+      .recommend-box h4 { margin-top: 0; font-weight: 700; font-size: 15px; }
+      .recommend-box ul { margin: 8px 0 0 0; padding-left: 22px; }
+      .recommend-box li { margin-bottom: 5px; }
+      .rb-normal   { background: #eafaf1; border-left: 5px solid #27ae60;
+                     color: #1a5c35; }
+      .rb-elevated { background: #fefde7; border-left: 5px solid #d4ac0d;
+                     color: #5a4a00; }
+      .rb-high     { background: #fef5ec; border-left: 5px solid #e67e22;
+                     color: #6e3300; }
+      .rb-critical { background: #fdf0ef; border-left: 5px solid #c0392b;
+                     color: #5c0a0a; }
+
+      /* ---- Chart & table accessibility ---- */
+      .dataTables_wrapper { font-size: 13px; }
+      .box-title { font-size: 15px !important; font-weight: 700; }
+
+      /* ---- Force readable yellow value boxes ---- */
+      .bg-yellow, .small-box.bg-yellow { background-color: #d4ac0d !important; }
+      .small-box.bg-yellow .inner p,
+      .small-box.bg-yellow .inner h3 { color: #fff !important; }
     "))),
 
     tabItems(
@@ -455,6 +560,27 @@ ui <- dashboardPage(
           valueBoxOutput("vb_trend",           width = 3),
           valueBoxOutput("vb_peak_month",      width = 3),
           valueBoxOutput("vb_months_elevated", width = 3)
+        ),
+
+        # -- Impact stat cards (real numbers from the data) --
+        fluidRow(
+          column(12,
+            div(style = "margin: 0 0 15px 0;",
+              h4(style = "margin: 5px 15px 10px; color: #2c3e50; font-weight:700;",
+                 "&#x1F4CA; What does this mean for Sugar Land?" |> HTML()),
+              fluidRow(
+                column(3, uiOutput("ic_incidents")),
+                column(3, uiOutput("ic_offload")),
+                column(3, uiOutput("ic_response")),
+                column(3, uiOutput("ic_surge"))
+              )
+            )
+          )
+        ),
+
+        # -- Recommended action based on current risk level --
+        fluidRow(
+          div(uiOutput("recommended_action"))
         ),
 
         fluidRow(
@@ -1049,6 +1175,145 @@ ui <- dashboardPage(
 # ============================================================================
 
 server <- function(input, output, session) {
+
+  # -- Impact Stat Cards -------------------------------------------------------
+
+  output$ic_incidents <- renderUI({
+    div(class = "impact-card ic-warning",
+      div(class = "ic-number",
+          format(impact_total_incidents, big.mark = ",")),
+      div(class = "ic-label", "EMS incidents in dataset"),
+      div(class = "ic-context",
+          paste0("Busiest station: ",
+                 impact_top_station$station_label[1], " (",
+                 format(impact_top_station$total_incidents[1], big.mark = ","),
+                 " calls, ",
+                 impact_top_station$emergent_pct[1], "% emergent)"))
+    )
+  })
+
+  output$ic_offload <- renderUI({
+    div(class = "impact-card ic-danger",
+      div(class = "ic-number",
+          paste0(impact_avg_offload, " min")),
+      div(class = "ic-label", "Average hospital offload time"),
+      div(class = "ic-context",
+          paste0(
+            format(impact_excess_offload_hrs, big.mark = ","),
+            " ambulance-hours lost above the 20-min benchmark &mdash; ",
+            "units unavailable for other calls during that time"
+          ) |> HTML())
+    )
+  })
+
+  output$ic_response <- renderUI({
+    delta <- impact_peak_response - impact_avg_response
+    div(class = "impact-card",
+      div(class = "ic-number",
+          paste0(impact_avg_response, " min")),
+      div(class = "ic-label", "Average EMS response time"),
+      div(class = "ic-context",
+          paste0("Worst recorded month: ", impact_peak_response,
+                 " min (+", round(delta, 1),
+                 " min above average). Every extra minute delays treatment."))
+    )
+  })
+
+  output$ic_surge <- renderUI({
+    pct <- round(100 * impact_surge_weeks / impact_total_weeks)
+    div(class = "impact-card ic-danger",
+      div(class = "ic-number",
+          paste0(impact_surge_weeks, " weeks")),
+      div(class = "ic-label", "Detected surge periods"),
+      div(class = "ic-context",
+          paste0(pct, "% of all tracked weeks exceeded the 2-sigma threshold &mdash; ",
+                 "spikes the system had no early warning of") |> HTML())
+    )
+  })
+
+  output$recommended_action <- renderUI({
+    latest    <- tail(usi_data %>% filter(!is.na(USI)), 1)
+    level     <- as.character(latest$risk_level)
+    usi_val   <- round(latest$USI, 2)
+
+    cfg <- switch(level,
+      "Normal" = list(
+        cls   = "rb-normal",
+        icon  = "&#x2705;",
+        title = "System Status: Normal",
+        body  = paste0(
+          "USI = ", usi_val, " (below baseline). Operations are running within expected parameters. ",
+          "No immediate action required."
+        ),
+        actions = c(
+          "Continue routine monitoring and staffing levels",
+          "Review upcoming events (holidays, heat waves) that could drive demand",
+          "Use this period to train on surge protocols"
+        )
+      ),
+      "Elevated" = list(
+        cls   = "rb-elevated",
+        icon  = "&#x26A0;&#xFE0F;",
+        title = "System Status: Elevated &mdash; Monitor Closely",
+        body  = paste0(
+          "USI = ", usi_val, " (above baseline). One or more operational signals are trending up. ",
+          "This is an early warning window &mdash; action now prevents a crisis later."
+        ),
+        actions = c(
+          "Alert shift supervisors to heightened demand patterns",
+          "Confirm apparatus readiness and staffing coverage for peak hours (10am&ndash;8pm)",
+          "Review hospital offload times &mdash; early delays cascade into response failures",
+          "Pre-position mutual-aid agreements with adjacent departments"
+        )
+      ),
+      "High" = list(
+        cls   = "rb-high",
+        icon  = "&#x1F7E0;",
+        title = "System Status: High Strain &mdash; Prepare Resources",
+        body  = paste0(
+          "USI = ", usi_val, " (significantly above baseline). The system is under measurable stress. ",
+          "Past high-strain months saw response times increase by up to ",
+          round(impact_peak_response - impact_avg_response, 1),
+          " minutes &mdash; directly impacting patient outcomes."
+        ),
+        actions = c(
+          "Activate additional units or voluntary overtime for peak windows",
+          "Notify hospital partners to prepare for elevated transport volume",
+          "Consider dynamic deployment: move units to highest-strain station districts",
+          "Brief Emergency Management on conditions; document in shift log"
+        )
+      ),
+      list(
+        cls   = "rb-critical",
+        icon  = "&#x1F534;",
+        title = "System Status: CRITICAL &mdash; Surge Conditions",
+        body  = paste0(
+          "USI = ", usi_val, " (critical threshold exceeded). The system is in surge. ",
+          "Ambulance availability is compromised. Every additional offload delay removes ",
+          "a unit from the field."
+        ),
+        actions = c(
+          "Immediately activate contingency staffing plan",
+          "Declare operational surge to hospital network &mdash; diversion protocols apply",
+          "Request mutual aid from Fort Bend County EMS",
+          "Open Emergency Operations Center (EOC) if sustained &gt; 48 hours",
+          "Document for after-action review and budget justification"
+        )
+      )
+    )
+
+    action_items <- paste0(
+      "<li>", cfg$actions, "</li>", collapse = "\n"
+    )
+
+    div(class = paste("recommend-box", cfg$cls),
+      HTML(paste0(
+        "<h4>", cfg$icon, " ", cfg$title, "</h4>",
+        "<p>", cfg$body, "</p>",
+        "<ul>", action_items, "</ul>"
+      ))
+    )
+  })
 
   # -- Value Boxes -----------------------------------------------------------
 
