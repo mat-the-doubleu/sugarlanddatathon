@@ -23,6 +23,7 @@ library(scales)
 library(stringr)
 library(zoo)
 library(leaflet)
+library(readxl)
 
 # -- Configuration -----------------------------------------------------------
 DATA_DIR <- "data"   # relative path for shinyapps.io deployment
@@ -192,6 +193,73 @@ water <- read.csv(file.path(DATA_DIR, "water-utl-srs.csv"),
 nac_rac <- read.csv(file.path(DATA_DIR, "nac_rac_boundaries_csv.csv"),
                     stringsAsFactors = FALSE)
 
+# 7. Fire Services Incident Calls (fire-specific incidents)
+fire_incidents <- read.csv(file.path(DATA_DIR, "fire_services_incident_calls.csv"),
+                           stringsAsFactors = FALSE) %>%
+  mutate(
+    datetime = ymd_hms(str_extract(Incident.Date, "\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}"), quiet = TRUE),
+    date  = as.Date(datetime),
+    month = floor_date(date, "month"),
+    week  = floor_date(date, "week"),
+    hour  = hour(datetime)
+  ) %>%
+  filter(!is.na(date)) %>%
+  arrange(date)
+
+# 8. Fire/EMS Services Average Turnout Time (monthly)
+turnout_time <- read.csv(file.path(DATA_DIR, "fire_ems_services_average_turnout_time.csv"),
+                         stringsAsFactors = FALSE) %>%
+  mutate(
+    month = as.Date(paste0("01 ", Month), format = "%d %B %Y")
+  ) %>%
+  filter(!is.na(month))
+
+# 9. Fire Station Coverage (coverage areas and boundaries)
+fire_coverage <- read.csv(file.path(DATA_DIR, "FIRE_STATION_COVERAGE.csv"),
+                          stringsAsFactors = FALSE)
+
+# 10. Mutual Aid Response (when outside agencies responded)
+mutual_aid <- read.csv(file.path(DATA_DIR, "mutual_aid_response.csv"),
+                       stringsAsFactors = FALSE) %>%
+  mutate(
+    datetime = ymd_hms(str_extract(Incident.Date, "\\d{4}-\\d{2}-\\d{2}.\\d{2}:\\d{2}:\\d{2}"), quiet = TRUE),
+    date  = as.Date(datetime),
+    month = floor_date(date, "month"),
+    week  = floor_date(date, "week")
+  ) %>%
+  filter(!is.na(date)) %>%
+  arrange(date)
+
+# 11. Dispatch Data (call processing time)
+dispatch <- read.csv(file.path(DATA_DIR, "dispatch.csv"),
+                     stringsAsFactors = FALSE) %>%
+  mutate(
+    date  = ymd(Date),
+    month = floor_date(date, "month"),
+    total_calls = as.numeric(Total.Number.of.Phone.Calls.Processed)
+  ) %>%
+  select(date, month, total_calls) %>%
+  filter(!is.na(date)) %>%
+  arrange(date)
+
+# 12. City Buildings (building data, potential fire risk)
+buildings <- tryCatch({
+  read_excel(file.path(DATA_DIR, "city-buildings.xlsx"), sheet = 1) %>%
+    as.data.frame() %>%
+    mutate_all(as.character)
+}, error = function(e) {
+  data.frame(note = "Could not load buildings data")
+})
+
+# 13. Traffic Box Master File (traffic light/congestion data)
+traffic <- tryCatch({
+  read_excel(file.path(DATA_DIR, "traffic-box-master-file-locations-and-artists-1.xlsx"), sheet = 1) %>%
+    as.data.frame() %>%
+    mutate_all(as.character)
+}, error = function(e) {
+  data.frame(note = "Could not load traffic data")
+})
+
 # -- Aggregations ------------------------------------------------------------
 
 # Monthly EMS incident counts (deduplicated at incident level)
@@ -261,7 +329,52 @@ zip_incident_density <- offload %>%
   ) %>%
   left_join(zip_geo, by = "zip")
 
-# -- Composite Urban Strain Index --------------------------------------------
+# -- Fire Services Aggregations -----------------------------------------------
+
+# Monthly fire incident counts
+monthly_fire <- fire_incidents %>%
+  group_by(month) %>%
+  summarise(
+    fire_incidents = n(),
+    .groups = "drop"
+  )
+
+# Daily fire incidents (for epi curve style visualization)
+daily_fire <- fire_incidents %>%
+  group_by(date) %>%
+  summarise(
+    fire_count = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(fire_roll7 = rollmean(fire_count, k = 7, fill = NA, align = "center"))
+
+# Average turnout time trends
+monthly_turnout <- turnout_time %>%
+  filter(!is.na(month)) %>%
+  mutate(
+    avg_turnout = as.numeric(Average.Response.Minutes)
+  ) %>%
+  select(month, avg_turnout)
+
+# -- Mutual Aid & Dispatch Aggregations ----------------------------------------
+
+# Monthly mutual aid requests
+monthly_mutual_aid <- mutual_aid %>%
+  group_by(month) %>%
+  summarise(
+    mutual_aid_calls = n(),
+    .groups = "drop"
+  )
+
+# Dispatch performance by month
+monthly_dispatch <- dispatch %>%
+  group_by(month) %>%
+  summarise(
+    dispatch_count = sum(total_calls, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# -- Composite Urban Strain Index (enhanced with new data) --------------------
 
 usi_data <- ems_response %>%
   mutate(month = floor_date(date, "month")) %>%
@@ -467,6 +580,8 @@ ui <- dashboardPage(
       menuItem("Infrastructure Requests", tabName = "infra"),
       menuItem("Station & ZIP Hotspots",    tabName = "spatial"),
       menuItem("Signal Correlation Analysis",     tabName = "correlation"),
+      menuItem("Fire Services Analysis", tabName = "fire"),
+      menuItem("Mutual Aid & Dispatch", tabName = "mutual_aid"),
       menuItem("Raw Data Explorer",       tabName = "explorer"),
       menuItem("About & Data Sources",     tabName = "about")
     ),
@@ -547,6 +662,9 @@ ui <- dashboardPage(
         font-weight: 800;
         line-height: 1.1;
         color: #1a2e45;
+        word-break: break-word;
+        white-space: normal;
+        max-width: 100%;
       }
       .impact-card .ic-label {
         font-size: 13px;
@@ -987,7 +1105,66 @@ ui <- dashboardPage(
       ),
 
       # ====================================================================
-      # TAB 10 -- Data Explorer
+      # TAB 10 -- Fire Services Analysis
+      # ====================================================================
+      tabItem(
+        tabName = "fire",
+
+        fluidRow(
+          box(title = "Daily Fire Incident Volume",
+              status = "danger", solidHeader = TRUE, width = 12,
+              plotlyOutput("plt_fire_daily", height = "350px"))
+        ),
+
+        fluidRow(
+          box(title = "Monthly Fire vs EMS Incidents",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_fire_vs_ems", height = "300px")),
+          box(title = "Fire/EMS Average Turnout Time Trend",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_turnout_time", height = "300px"))
+        ),
+
+        fluidRow(
+          box(title = "Fire Incident Types",
+              status = "warning", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_fire_types", height = "300px")),
+          box(title = "Fire Station Coverage Summary",
+              status = "success", solidHeader = TRUE, width = 6,
+              DTOutput("dt_fire_coverage"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 11 -- Mutual Aid & Dispatch
+      # ====================================================================
+      tabItem(
+        tabName = "mutual_aid",
+
+        fluidRow(
+          box(title = "Monthly Mutual Aid Requests",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_mutual_aid_trend", height = "300px")),
+          box(title = "Multi-Agency Response Pattern",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_mutual_aid_monthly", height = "300px"))
+        ),
+
+        fluidRow(
+          box(title = "Dispatch Performance Over Time",
+              status = "danger", solidHeader = TRUE, width = 12,
+              plotlyOutput("plt_dispatch_trend", height = "350px"))
+        ),
+
+        fluidRow(
+          box(title = "EMS + Fire + Mutual Aid Composite View",
+              status = "warning", solidHeader = TRUE, width = 12,
+              plotlyOutput("plt_all_services_overlay", height = "350px"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 12 -- Data Explorer
       # ====================================================================
       tabItem(
         tabName = "explorer",
@@ -1004,7 +1181,11 @@ ui <- dashboardPage(
                           "Calls for Service"      = "cfs",
                           "Water Utility Requests" = "water",
                           "Station-Level Strain"   = "station",
-                          "Weekly Surge Data"      = "weekly"
+                          "Weekly Surge Data"      = "weekly",
+                          "Fire Services Incidents" = "fire",
+                          "Fire Turnout Time"      = "turnout",
+                          "Mutual Aid Responses"   = "mutual",
+                          "Dispatch Data"          = "dispatch"
                         ), selected = "usi"),
             DTOutput("dt_explorer")
           )
@@ -1027,12 +1208,19 @@ ui <- dashboardPage(
               <p>This dashboard provides a unified, data-driven view of operational strain on Sugar Land's emergency and infrastructure services. It is designed for residents, business owners, and city staff to monitor system status, spot trends, and support resource planning.</p>
               <h4>Data Sources Used</h4>
               <ul>
-                <li><b>EMS Average Response Times</b> (monthly, Jan 2023–Nov 2025)</li>
-                <li><b>Emergency Services Incident Calls</b> (~25,000, Jan 2023–Sep 2024)</li>
-                <li><b>Hospital Offload Times</b> (~4,500, 2023)</li>
-                <li><b>Calls for Service</b> (~4,200, Dec 2023)</li>
-                <li><b>Water Utility Service Requests</b> (~1,500, Oct 2023)</li>
-                <li><b>NAC/RAC Activity Center Boundaries</b> (14 zones)</li>
+                <li><b>EMS Average Response Times</b> (ems_average_response.csv)</li>
+                <li><b>Emergency Services Incident Calls</b> (emergency_services_incident_calls.csv)</li>
+                <li><b>Hospital Offload Times</b> (2023-hospital-offload-time.csv)</li>
+                <li><b>Calls for Service</b> (cfs-december.csv)</li>
+                <li><b>Water Utility Service Requests</b> (water-utl-srs.csv)</li>
+                <li><b>NAC/RAC Activity Center Boundaries</b> (nac_rac_boundaries_csv.csv)</li>
+                <li><b>City Buildings</b> (city-buildings.xlsx)</li>
+                <li><b>Fire/EMS Services Average Turnout Time</b> (fire_ems_services_average_turnout_time.csv)</li>
+                <li><b>Fire Services Incident Calls</b> (fire_services_incident_calls.csv)</li>
+                <li><b>Fire Station Coverage</b> (FIRE_STATION_COVERAGE.csv)</li>
+                <li><b>Mutual Aid Response</b> (mutual_aid_response.csv)</li>
+                <li><b>Dispatch</b> (dispatch.csv)</li>
+                <li><b>Traffic Box Master File</b> (traffic-box-master-file-locations-and-artists-1.xlsx)</li>
               </ul>
               <h4>How Real-Time Data Could Work</h4>
               <p>Real-time data access would require direct API integration with city, hospital, or state systems. This is feasible for weather, traffic, and some health feeds, but most city operational data is only available monthly or quarterly. If real-time feeds become available, this dashboard can be extended to poll APIs and update live.</p>
@@ -1103,11 +1291,14 @@ server <- function(input, output, session) {
   })
 
   # Floating summary status panel
+  # Floating summary status panel (closable)
   output$summary_status <- renderUI({
     latest <- tail(usi_data %>% filter(!is.na(USI)), 1)
     level  <- as.character(latest$risk_level)
     usi_v  <- round(latest$USI, 2)
     HTML(paste0(
+      "<div style='position:relative;'>",
+      "<button id='close-summary' style='position:absolute;top:2px;right:2px;border:none;background:transparent;font-size:18px;line-height:1;color:#888;cursor:pointer;' onclick=\"document.getElementById('floating-summary').style.display='none'\">&times;</button>",
       "<h4>System Status Summary</h4>",
       "<ul>",
       "<li><b>Current USI:</b> ", usi_v, " (", level, ")</li>",
@@ -1119,9 +1310,27 @@ server <- function(input, output, session) {
       "<li><b>Most transports ZIP:</b> ", if (nrow(zip_transport) > 0) zip_transport$zip_code[1] else "N/A", "</li>",
       "</ul>",
       "<hr style='margin:8px 0'>",
-      "<b>Data sources:</b> EMS, incident calls, hospital offload, CFS, water utility, NAC/RAC boundaries."
+      "<b>Data sources:</b> EMS, incident calls, hospital offload, CFS, water utility, NAC/RAC boundaries.",
+      "</div>"
     ))
   })
+# To run this dashboard on another laptop, copy the entire project folder including the data/ directory and all CSV files. The folder structure must be:
+#   sugar-land-usi-dashboard/
+#     app.R
+#     data/
+#       2023-hospital-offload-time.csv
+#       cfs-december.csv
+#       city-buildings.xlsx
+#       dispatch.csv
+#       emergency_services_incident_calls.csv
+#       ems_average_response.csv
+#       fire_ems_services_average_turnout_time.csv
+#       fire_services_incident_calls.csv
+#       FIRE_STATION_COVERAGE.csv
+#       mutual_aid_response.csv
+#       nac_rac_boundaries_csv.csv
+#       traffic-box-master-file-locations-and-artists-1.xlsx
+#       water-utl-srs.csv
 
   # -- 30-Day Forecast Plot --------------------------------------------------
 
@@ -2070,7 +2279,148 @@ server <- function(input, output, session) {
       )
   })
 
-  # -- TAB 10: Data Explorer -------------------------------------------------
+  # -- TAB 10: Fire Services Analysis ----------------------------------------
+
+  output$plt_fire_daily <- renderPlotly({
+    p <- ggplot(daily_fire, aes(x = date, y = fire_count)) +
+      geom_col(fill = "#e74c3c", alpha = 0.7) +
+      geom_line(aes(y = fire_roll7), color = "#c0392b", size = 1) +
+      labs(title = "Daily Fire Incidents (7-day rolling average)",
+           x = NULL, y = "Fire Incidents") +
+      theme_minimal() +
+      theme(plot.title = element_text(size = 13, face = "bold"))
+    ggplotly(p, tooltip = c("x", "y")) %>% config(displayModeBar = FALSE)
+  })
+
+  output$plt_fire_vs_ems <- renderPlotly({
+    comp <- monthly_fire %>%
+      left_join(monthly_ems %>% select(month, ems = ems_dispatches), by = "month") %>%
+      pivot_longer(cols = c(fire_incidents, ems), names_to = "Service", values_to = "Count") %>%
+      filter(!is.na(Count))
+    p <- ggplot(comp, aes(x = month, y = Count, fill = Service)) +
+      geom_col(position = "dodge", alpha = 0.8) +
+      scale_fill_manual(values = c(fire_incidents = "#e74c3c", ems = "#3498db")) +
+      labs(title = "Fire vs EMS Incident Volume (Monthly)",
+           x = NULL, y = "Incidents", fill = NULL) +
+      theme_minimal() +
+      theme(plot.title = element_text(size = 13, face = "bold"))
+    ggplotly(p, tooltip = c("x", "y", "fill")) %>% config(displayModeBar = FALSE)
+  })
+
+  output$plt_turnout_time <- renderPlotly({
+    if (nrow(monthly_turnout) > 0 && !is.na(monthly_turnout$avg_turnout[1])) {
+      p <- ggplot(monthly_turnout %>% filter(!is.na(avg_turnout)), aes(x = month, y = avg_turnout)) +
+        geom_line(color = "#2980b9", size = 1) +
+        geom_point(color = "#2980b9", size = 2) +
+        labs(title = "Fire/EMS Average Turnout Time Trend",
+             x = NULL, y = "Minutes") +
+        theme_minimal() +
+        theme(plot.title = element_text(size = 13, face = "bold"))
+      ggplotly(p, tooltip = c("x", "y")) %>% config(displayModeBar = FALSE)
+    } else {
+      ggplot() + annotate("text", x = 0.5, y = 0.5, label = "No turnout time data") +
+        theme_void()
+    }
+  })
+
+  output$plt_fire_types <- renderPlotly({
+    if (nrow(fire_incidents) > 0) {
+      types <- fire_incidents %>%
+        group_by(Incident.Type) %>%
+        summarise(count = n(), .groups = "drop") %>%
+        arrange(desc(count)) %>%
+        slice_head(n = 10)
+      p <- ggplot(types, aes(x = reorder(Incident.Type, count), y = count)) +
+        geom_col(fill = "#e67e22", alpha = 0.8) +
+        coord_flip() +
+        labs(title = "Top 10 Fire Incident Types", x = NULL, y = "Count") +
+        theme_minimal() +
+        theme(plot.title = element_text(size = 13, face = "bold"))
+      ggplotly(p, tooltip = c("x", "y")) %>% config(displayModeBar = FALSE)
+    } else {
+      ggplot() + annotate("text", x = 0.5, y = 0.5, label = "No fire incident data") +
+        theme_void()
+    }
+  })
+
+  output$dt_fire_coverage <- renderDT({
+    if (nrow(fire_coverage) > 0) {
+      datatable(fire_coverage %>% head(10), options = list(pageLength = 5, scrollX = TRUE))
+    } else {
+      datatable(data.frame(message = "No fire station coverage data loaded"))
+    }
+  })
+
+  # -- TAB 11: Mutual Aid & Dispatch ----------------------------------------
+
+  output$plt_mutual_aid_trend <- renderPlotly({
+    if (nrow(monthly_mutual_aid) > 0) {
+      p <- ggplot(monthly_mutual_aid, aes(x = month, y = mutual_aid_calls)) +
+        geom_col(fill = "#9b59b6", alpha = 0.8) +
+        labs(title = "Mutual Aid Requests Over Time",
+             x = NULL, y = "Mutual Aid Calls") +
+        theme_minimal() +
+        theme(plot.title = element_text(size = 13, face = "bold"))
+      ggplotly(p, tooltip = c("x", "y")) %>% config(displayModeBar = FALSE)
+    } else {
+      plotly_empty() %>% layout(title = "No mutual aid data")
+    }
+  })
+
+  output$plt_mutual_aid_monthly <- renderPlotly({
+    if (nrow(monthly_mutual_aid) > 0) {
+      p <- ggplot(monthly_mutual_aid, aes(x = month, y = mutual_aid_calls)) +
+        geom_line(color = "#e74c3c", linewidth = 1) +
+        geom_point(color = "#e74c3c", size = 2) +
+        labs(title = "Monthly Mutual Aid Requests",
+             x = NULL, y = "Count") +
+        theme_minimal() +
+        theme(plot.title = element_text(size = 13, face = "bold"))
+      ggplotly(p, tooltip = c("x", "y")) %>% config(displayModeBar = FALSE)
+    } else {
+      plotly_empty() %>% layout(title = "No mutual aid data")
+    }
+  })
+
+  output$plt_dispatch_trend <- renderPlotly({
+    if (nrow(monthly_dispatch) > 0) {
+      p <- ggplot(monthly_dispatch, aes(x = month, y = dispatch_count)) +
+        geom_area(fill = "#3498db", alpha = 0.6) +
+        geom_line(color = "#2980b9", linewidth = 1) +
+        labs(title = "Dispatch Call Volume Over Time",
+             x = NULL, y = "Dispatches") +
+        theme_minimal() +
+        theme(plot.title = element_text(size = 13, face = "bold"))
+      ggplotly(p, tooltip = c("x", "y")) %>% config(displayModeBar = FALSE)
+    } else {
+      plotly_empty() %>% layout(title = "No dispatch data")
+    }
+  })
+
+  output$plt_all_services_overlay <- renderPlotly({
+    comp <- monthly_ems %>%
+      select(month, EMS = ems_dispatches) %>%
+      left_join(monthly_fire %>% select(month, Fire = fire_incidents), by = "month") %>%
+      left_join(monthly_mutual_aid %>% select(month, `Mutual Aid` = mutual_aid_calls), by = "month") %>%
+      left_join(monthly_dispatch %>% select(month, Dispatch = dispatch_count), by = "month") %>%
+      pivot_longer(cols = -month, names_to = "Service", values_to = "Count") %>%
+      filter(!is.na(Count))
+    
+    p <- plot_ly() %>%
+      add_lines(data = comp %>% filter(Service == "EMS"), x = ~month, y = ~Count, name = "EMS", line = list(color = "#3498db")) %>%
+      add_lines(data = comp %>% filter(Service == "Fire"), x = ~month, y = ~Count, name = "Fire", line = list(color = "#e74c3c")) %>%
+      add_lines(data = comp %>% filter(Service == "Mutual Aid"), x = ~month, y = ~Count, name = "Mutual Aid", line = list(color = "#9b59b6")) %>%
+      add_lines(data = comp %>% filter(Service == "Dispatch"), x = ~month, y = ~Count, name = "Dispatch", line = list(color = "#f39c12")) %>%
+      layout(
+        title = "All Services Activity Overlay",
+        xaxis = list(title = ""),
+        yaxis = list(title = "Count"),
+        hovermode = "x unified"
+      ) %>% config(displayModeBar = FALSE)
+    p
+  })
+
+  # -- TAB 12: Data Explorer -------------------------------------------------
 
   output$dt_explorer <- renderDT({
     df <- switch(input$ds_select,
@@ -2112,7 +2462,24 @@ server <- function(input, output, session) {
       "weekly" = weekly_incidents %>%
         select(Week = week, Count = count,
                `Roll Mean` = roll_mean, `Roll SD` = roll_sd,
-               `Z-Score` = z_score, Surge = surge)
+               `Z-Score` = z_score, Surge = surge),
+
+      "fire" = fire_incidents %>%
+        select(Date = date, Type = Incident.Type, Station = Station,
+               District = District.Name, Shift = Shift) %>%
+        head(2000),
+
+      "turnout" = turnout_time %>%
+        select(Month = month, `Turnout (min)` = Average.Response.Minutes) %>%
+        head(2000),
+
+      "mutual" = mutual_aid %>%
+        select(Date = date, Type = Incident.Type, District = District.Name) %>%
+        head(2000),
+
+      "dispatch" = dispatch %>%
+        select(Date = date, `Total Calls` = total_calls) %>%
+        head(2000)
     )
 
     datatable(df,
