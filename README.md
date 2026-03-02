@@ -106,16 +106,10 @@ sugar-land-usi-dashboard/
 
 ---
 
-## 🏆 Judging Criteria Alignment
+## Future Directions
 
-| Criterion | How This Addresses It |
-|---|---|
-| **Impact** | Shifts Sugar Land from reactive to proactive emergency management by detecting strain surges before they become crises |
-| **Creativity** | Applies wastewater epidemiology's viral-load surveillance framework to operational city data — including an Epidemic Curve and operational R-number |
-| **Validity** | Z-score normalization, SPC-based surge detection, and weighted composite index are statistically rigorous; mirrors peer-reviewed surveillance methods |
-| **Relevance** | Exclusively uses Sugar Land's own open data; map anchored to Sugar Land fire stations + hospitals |
-| **Presentation** | Live public URL, 11-tab interactive dashboard, epidemiological framing explained throughout |
-
----
+- Real time tracking with automatically updating data of the most up-to-date datasets
+- More integrated features into the geographical map to portray spatiotemporal trends in visual manner
+- Possible current results/takeaways for actionable insights for policymakers
 
 *Inspired by the [Houston Wastewater Epidemiology Dashboard](https://houstonwastewater.org/) — City of Houston × Rice University × Houston Health Department*
