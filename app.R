@@ -1,0 +1,1865 @@
+################################################################################
+# Municipal Operational Surveillance Dashboard
+# "If wastewater surveillance detects viral signals, what municipal datasets
+#  can act as complementary early-warning signals of community strain?"
+#
+# Inspired by: Houston Wastewater Epidemiology Dashboard
+#              (City of Houston x Rice University x Houston Health Dept.)
+#
+# Data: Sugar Land, TX Open Data Portal
+# Framework: R Shiny + shinydashboard + plotly + leaflet
+################################################################################
+
+# -- Libraries ---------------------------------------------------------------
+library(shiny)
+library(shinydashboard)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(ggplot2)
+library(plotly)
+library(DT)
+library(scales)
+library(stringr)
+library(zoo)
+library(leaflet)
+
+# -- Configuration -----------------------------------------------------------
+DATA_DIR <- "data"   # relative path for shinyapps.io deployment
+
+# USI Component Weights (inspired by epidemiological signal weighting)
+W_EMS_LOAD      <- 0.40   # Volume of community demand (total viral copies)
+W_RESPONSE_TIME <- 0.35   # System processing delay   (capacity saturation)
+W_OFFLOAD_DELAY <- 0.25   # Downstream processing     (hospital absorption)
+
+# Risk thresholds (sigma-based, like outbreak detection)
+THRESH_ELEVATED <- 0.00
+THRESH_HIGH     <- 0.75
+THRESH_CRITICAL <- 1.50
+
+# Surge detection parameters
+ROLLING_WINDOW  <- 4      # weeks for baseline
+SURGE_SIGMA     <- 2      # sigma threshold for surge flag
+
+# -- Helper Functions --------------------------------------------------------
+zscore <- function(x) {
+  mu <- mean(x, na.rm = TRUE)
+  s  <- sd(x, na.rm = TRUE)
+  if (is.na(s) || s == 0) return(rep(0, length(x)))
+  (x - mu) / s
+}
+
+classify_risk <- function(usi) {
+  case_when(
+    usi >  THRESH_CRITICAL ~ "Critical",
+    usi >  THRESH_HIGH     ~ "High",
+    usi >  THRESH_ELEVATED ~ "Elevated",
+    TRUE                   ~ "Normal"
+  )
+}
+
+risk_colors <- c(
+  "Critical" = "#e74c3c",
+  "High"     = "#e67e22",
+  "Elevated" = "#f1c40f",
+  "Normal"   = "#27ae60"
+)
+
+risk_box_color <- function(level) {
+  switch(level,
+         "Critical" = "red", "High" = "orange",
+         "Elevated" = "yellow", "Normal" = "green", "blue")
+}
+
+# -- Geospatial Reference Data -----------------------------------------------
+# Sugar Land Fire Station locations (City of Sugar Land public records)
+station_geo <- data.frame(
+  station_label = paste("Station", 1:8),
+  name = c(
+    "Sugar Land Fire Station 1",
+    "Sugar Land Fire Station 2",
+    "Sugar Land Fire Station 3",
+    "Sugar Land Fire Station 4",
+    "Sugar Land Fire Station 5",
+    "Sugar Land Fire Station 6",
+    "Sugar Land Fire Station 7",
+    "Sugar Land Fire Station 8"
+  ),
+  address = c(
+    "1100 Hwy 6 S",
+    "13838 Southwest Fwy",
+    "3950 Settlement Way",
+    "4630 Sweetwater Blvd",
+    "6420 Elkins Rd",
+    "345 Pavilion Blvd",
+    "16555 Lexington Blvd",
+    "4543 Hwy 6 N"
+  ),
+  lat = c(29.6058, 29.5877, 29.5733, 29.5502, 29.5416, 29.5984, 29.5685, 29.6242),
+  lng = c(-95.6190, -95.6088, -95.6343, -95.6368, -95.5987, -95.6530, -95.6582, -95.6107),
+  stringsAsFactors = FALSE
+)
+
+# Sugar Land Hospitals receiving EMS transports
+hospital_geo <- data.frame(
+  name = c(
+    "Houston Methodist Sugar Land",
+    "St. Luke's Hospital Sugar Land",
+    "Memorial Hermann Sugar Land",
+    "OakBend Medical Center"
+  ),
+  lat = c(29.5818, 29.6098, 29.5733, 29.5945),
+  lng = c(-95.6350, -95.6196, -95.6082, -95.6185),
+  stringsAsFactors = FALSE
+)
+
+# ZIP Code centroids for Sugar Land
+zip_geo <- data.frame(
+  zip   = c("77478", "77479", "77498"),
+  label = c("77478 (Central)", "77479 (South/SW)", "77498 (NW)"),
+  lat   = c(29.5970, 29.5620, 29.6110),
+  lng   = c(-95.6200, -95.6350, -95.5900),
+  stringsAsFactors = FALSE
+)
+
+# -- Data Loading & Cleaning -------------------------------------------------
+
+# 1. EMS Average Response Times (monthly, Jan 2023 - Nov 2025)
+ems_response <- read.csv(file.path(DATA_DIR, "ems_average_response.csv"),
+                         stringsAsFactors = FALSE) %>%
+  mutate(
+    date = as.Date(parse_date_time(paste0("01-", Date), orders = "d-y-b")),
+    parts = strsplit(Avg.Response, ":"),
+    response_min = as.numeric(sapply(parts, `[`, 1)),
+    response_sec = as.numeric(sapply(parts, `[`, 2)),
+    response_total_sec = response_min * 60 + response_sec,
+    response_decimal   = response_total_sec / 60
+  ) %>%
+  select(date, Avg.Response, response_total_sec, response_decimal) %>%
+  arrange(date)
+
+# 2. Emergency Services Incident Calls (~25K rows, Jan 2023 - Sep 2024)
+incidents <- read.csv(file.path(DATA_DIR, "emergency_services_incident_calls.csv"),
+                      stringsAsFactors = FALSE) %>%
+  mutate(
+    datetime = ymd_hms(str_extract(Incident.Date,
+                                   "\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}")),
+    date     = as.Date(datetime),
+    month    = floor_date(date, "month"),
+    week     = floor_date(date, "week"),
+    hour     = hour(datetime),
+    station_num   = str_extract(Station, "\\d+"),
+    station_label = paste("Station", station_num)
+  )
+
+# 3. Hospital Offload Times (~4,500 rows, 2023)
+offload <- read.csv(file.path(DATA_DIR, "2023-hospital-offload-time.csv"),
+                    stringsAsFactors = FALSE) %>%
+  mutate(
+    date     = mdy(Incident.Date),
+    month    = floor_date(date, "month"),
+    arrival  = mdy_hm(At.Destination.Time),
+    transfer = mdy_hm(Transfer.of.Patient.Care.Time),
+    offload_minutes = as.numeric(difftime(transfer, arrival, units = "mins")),
+    zip      = as.character(ZIP.Postal),
+    hospital = Transported.To...Destination
+  ) %>%
+  filter(!is.na(offload_minutes), offload_minutes >= 0, offload_minutes < 180)
+
+# 4. Calls for Service (~4,200 rows, Dec 2023)
+cfs <- read.csv(file.path(DATA_DIR, "cfs-december.csv"),
+                stringsAsFactors = FALSE) %>%
+  mutate(
+    datetime = ymd_hms(calltime, quiet = TRUE),
+    date     = as.Date(datetime),
+    month    = floor_date(date, "month"),
+    hour     = hour(datetime)
+  ) %>%
+  filter(!is.na(date))
+
+# 5. Water Utility Service Requests (~1,500 rows, Oct 2023)
+water <- read.csv(file.path(DATA_DIR, "water-utl-srs.csv"),
+                  stringsAsFactors = FALSE) %>%
+  mutate(
+    datetime = parse_date_time(Date.Initiated, orders = c("ymd IMp", "ymd HM")),
+    date     = as.Date(datetime),
+    month    = floor_date(date, "month"),
+    zip      = str_extract(Formatted.Address, "\\d{5}$"),
+    category = Description
+  )
+
+# 6. NAC/RAC Activity Center Boundaries (14 zones)
+nac_rac <- read.csv(file.path(DATA_DIR, "nac_rac_boundaries_csv.csv"),
+                    stringsAsFactors = FALSE)
+
+# -- Aggregations ------------------------------------------------------------
+
+# Monthly EMS incident counts (deduplicated at incident level)
+monthly_ems <- incidents %>%
+  mutate(incident_id = paste(Incident.Date, District)) %>%
+  group_by(month) %>%
+  summarise(
+    ems_unique_incidents = n_distinct(incident_id),
+    ems_dispatches       = n(),
+    emergent_pct = mean(Priority == "Emergent", na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Monthly hospital offload statistics
+monthly_offload <- offload %>%
+  group_by(month) %>%
+  summarise(
+    avg_offload  = mean(offload_minutes, na.rm = TRUE),
+    med_offload  = median(offload_minutes, na.rm = TRUE),
+    p90_offload  = quantile(offload_minutes, 0.9, na.rm = TRUE),
+    transports   = n(),
+    .groups = "drop"
+  )
+
+# Monthly station-level
+monthly_station <- incidents %>%
+  group_by(month, station_label) %>%
+  summarise(
+    incidents = n(),
+    emergent  = sum(Priority == "Emergent", na.rm = TRUE),
+    .groups   = "drop"
+  )
+
+# Monthly ZIP-level offload
+monthly_zip_offload <- offload %>%
+  group_by(month, zip) %>%
+  summarise(avg_offload = mean(offload_minutes, na.rm = TRUE),
+            count = n(), .groups = "drop")
+
+# Station totals for map
+station_totals <- incidents %>%
+  group_by(station_label) %>%
+  summarise(
+    total_incidents = n(),
+    emergent = sum(Priority == "Emergent", na.rm = TRUE),
+    emergent_pct = round(100 * mean(Priority == "Emergent", na.rm = TRUE), 1),
+    .groups = "drop"
+  ) %>%
+  left_join(station_geo, by = "station_label")
+
+# Hospital transport counts
+hospital_totals <- offload %>%
+  group_by(hospital) %>%
+  summarise(
+    transports = n(),
+    avg_offload = round(mean(offload_minutes, na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+
+# ZIP incident density for map
+zip_incident_density <- offload %>%
+  group_by(zip) %>%
+  summarise(
+    transports      = n(),
+    avg_offload     = round(mean(offload_minutes, na.rm = TRUE), 1),
+    .groups = "drop"
+  ) %>%
+  left_join(zip_geo, by = "zip")
+
+# -- Composite Urban Strain Index --------------------------------------------
+
+usi_data <- ems_response %>%
+  mutate(month = floor_date(date, "month")) %>%
+  left_join(monthly_ems, by = "month") %>%
+  left_join(monthly_offload, by = "month") %>%
+  mutate(
+    z_ems_load      = zscore(ems_dispatches),
+    z_response_time = zscore(response_decimal),
+    z_offload_delay = zscore(avg_offload),
+    across(starts_with("z_"), ~ ifelse(is.na(.x), 0, .x)),
+    USI = W_EMS_LOAD      * z_ems_load +
+          W_RESPONSE_TIME * z_response_time +
+          W_OFFLOAD_DELAY * z_offload_delay,
+    risk_level = factor(classify_risk(USI),
+                        levels = c("Normal", "Elevated", "High", "Critical"))
+  )
+
+# -- Station-Level Strain ----------------------------------------------------
+
+station_strain <- monthly_station %>%
+  group_by(station_label) %>%
+  mutate(
+    z_incidents = zscore(incidents),
+    z_emergent  = zscore(emergent),
+    strain      = 0.6 * z_incidents + 0.4 * z_emergent,
+    risk_level  = classify_risk(strain)
+  ) %>%
+  ungroup()
+
+# Latest-month station strain for the map
+latest_month <- max(station_strain$month, na.rm = TRUE)
+station_strain_latest <- station_strain %>%
+  filter(month == latest_month) %>%
+  left_join(station_geo, by = "station_label")
+
+# -- Surge Detection (weekly) ------------------------------------------------
+
+weekly_incidents <- incidents %>%
+  group_by(week) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  arrange(week) %>%
+  mutate(
+    roll_mean = rollmean(count, k = ROLLING_WINDOW, fill = NA, align = "right"),
+    roll_sd   = rollapply(count, width = ROLLING_WINDOW, FUN = sd,
+                          fill = NA, align = "right"),
+    z_score   = (count - roll_mean) / roll_sd,
+    surge     = !is.na(z_score) & z_score > SURGE_SIGMA
+  )
+
+# -- Epidemic Curve (daily) --------------------------------------------------
+
+epi_curve <- incidents %>%
+  group_by(date) %>%
+  summarise(
+    total        = n(),
+    ems_calls    = sum(str_detect(Incident.Type, "EMS"), na.rm = TRUE),
+    mva          = sum(str_detect(Incident.Type, "Motor vehicle|vehicle accident"), na.rm = TRUE),
+    medical      = sum(str_detect(Incident.Type, "Medical"), na.rm = TRUE),
+    other        = total - ems_calls - mva - medical,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    roll7 = rollmean(total, k = 7, fill = NA, align = "center")
+  )
+
+# -- Growth Rate (Rt analog) -------------------------------------------------
+# Week-over-week growth rate = this_week / last_week, analogous to Rt
+weekly_growth <- weekly_incidents %>%
+  mutate(
+    prev_count = lag(count),
+    growth_rate = count / prev_count,
+    growth_rate = ifelse(is.infinite(growth_rate) | is.na(growth_rate),
+                         NA, growth_rate)
+  )
+
+# -- Incident type by month --------------------------------------------------
+type_monthly <- incidents %>%
+  group_by(month, Incident.Type) %>%
+  summarise(count = n(), .groups = "drop")
+
+
+# ============================================================================
+# UI
+# ============================================================================
+
+ui <- dashboardPage(
+  skin = "black",
+
+  # -- Header ----------------------------------------------------------------
+  dashboardHeader(
+    title = span(
+      style = "font-size: 16px;",
+      icon("virus"), " Sugar Land Operational Surveillance"
+    ),
+    titleWidth = 450
+  ),
+
+  # -- Sidebar ---------------------------------------------------------------
+  dashboardSidebar(
+    width = 260,
+    sidebarMenu(
+      id = "tabs",
+      menuItem("Strain Index (USI)",  tabName = "usi",
+               icon = icon("heartbeat"), badgeLabel = "core", badgeColor = "red"),
+      menuItem("Epidemic Curve",      tabName = "epicurve",
+               icon = icon("chart-area")),
+      menuItem("Operational Map",     tabName = "map",
+               icon = icon("map-marked-alt")),
+      menuItem("Component Signals",   tabName = "components",
+               icon = icon("layer-group")),
+      menuItem("Spatial Hotspots",    tabName = "spatial",
+               icon = icon("fire")),
+      menuItem("Surge Detection",     tabName = "surge",
+               icon = icon("exclamation-triangle")),
+      menuItem("Hospital Offload",    tabName = "hospital",
+               icon = icon("hospital")),
+      menuItem("Infrastructure Load", tabName = "infra",
+               icon = icon("wrench")),
+      menuItem("Correlation Lab",     tabName = "correlation",
+               icon = icon("project-diagram")),
+      menuItem("Data Explorer",       tabName = "explorer",
+               icon = icon("database")),
+      menuItem("About / Methodology", tabName = "about",
+               icon = icon("info-circle"))
+    ),
+    hr(),
+    div(
+      style = "padding: 10px 15px; color: #b8c7ce; font-size: 11px; line-height: 1.6;",
+      HTML(
+        "<b style='color:#00b4d8;'>CONCEPT</b><br>
+        If wastewater surveillance detects <em>viral</em> signals,
+        can municipal datasets act as complementary
+        early-warning signals of <em>community strain</em>?<br><br>
+        <b style='color:#00b4d8;'>INSPIRED BY</b><br>
+        Houston Wastewater Epidemiology Dashboard<br>
+        <span style='font-size:10px;'>(City of Houston &times; Rice University &times;
+        Houston Health Department)</span>"
+      )
+    )
+  ),
+
+  # -- Body ------------------------------------------------------------------
+  dashboardBody(
+
+    tags$head(tags$style(HTML("
+      .content-wrapper    { background: #ecf0f5; }
+      .small-box          { border-radius: 8px; }
+      .box                { border-radius: 8px; border-top-width: 3px; }
+      .epi-note {
+        background: linear-gradient(135deg, #0d1b2a 0%, #1b2838 100%);
+        color: #e0e0e0; padding: 18px 22px; border-radius: 10px;
+        border-left: 5px solid #00b4d8; margin: 0 15px 15px 15px; width: 100%;
+      }
+      .epi-note h4 { color: #00b4d8; margin-top: 0; font-weight: 700; }
+      .epi-note p  { margin-bottom: 6px; line-height: 1.6; }
+      .epi-note code { color: #48cae4; background: rgba(72,202,228,0.1);
+                       padding: 1px 5px; border-radius: 3px; }
+      .kpi-strip { text-align: center; padding: 10px; }
+      .kpi-strip h2 { margin: 0; font-weight: 800; }
+      .kpi-strip p  { margin: 0; font-size: 12px; color: #7f8c8d; }
+    "))),
+
+    tabItems(
+
+      # ====================================================================
+      # TAB 1 -- Urban Strain Index
+      # ====================================================================
+      tabItem(
+        tabName = "usi",
+
+        fluidRow(
+          div(class = "epi-note",
+            HTML("
+              <h4>&#x1F50D; Urban Strain Index &mdash; The Composite Signal</h4>
+              <p>Just as wastewater viral-RNA concentrations act as a
+              <b>leading indicator</b> of community infection, the
+              <b>Urban Strain Index (USI)</b> aggregates operational
+              'loads'&mdash;EMS call volume, response-time delays, and
+              hospital offload times&mdash;into a single composite
+              signal. <b>Think of it as a Ct value for municipal
+              operations:</b> a rising USI means the system is under
+              increasing strain, even if no single metric has
+              breached a threshold.</p>
+              <p><code>USI = 0.40 &times; EMS-load(z) + 0.35 &times;
+              response-time(z) + 0.25 &times; offload-delay(z)</code></p>
+            "))
+        ),
+
+        fluidRow(
+          valueBoxOutput("vb_current_usi",     width = 3),
+          valueBoxOutput("vb_trend",           width = 3),
+          valueBoxOutput("vb_peak_month",      width = 3),
+          valueBoxOutput("vb_months_elevated", width = 3)
+        ),
+
+        fluidRow(
+          box(
+            title = "Urban Strain Index Timeline",
+            status = "primary", solidHeader = TRUE, width = 12,
+            plotlyOutput("plt_usi_timeline", height = "420px"),
+            hr(),
+            HTML("<small><b>Reading the chart:</b> Values above 0 =
+              above-average strain. Background color bands indicate
+              risk zones: <span style='color:#27ae60'>Normal</span> |
+              <span style='color:#f1c40f'>Elevated</span> |
+              <span style='color:#e67e22'>High</span> |
+              <span style='color:#e74c3c'>Critical</span>.</small>")
+          )
+        ),
+
+        fluidRow(
+          box(title = "Component Contribution (Stacked)",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_usi_decomp", height = "360px")),
+          box(title = "Risk Heat-Calendar",
+              status = "warning", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_risk_calendar", height = "360px"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 2 -- Epidemic Curve
+      # ====================================================================
+      tabItem(
+        tabName = "epicurve",
+
+        fluidRow(
+          div(class = "epi-note",
+            HTML("
+              <h4>&#x1F4C8; Epidemic Curve &mdash; Daily Incident Histogram</h4>
+              <p>In epidemiology, the <b>epidemic curve</b> (epi curve)
+              is the foundational visualization: a histogram of cases
+              over time that reveals the shape of an outbreak&mdash;is it
+              accelerating, peaking, or declining? Here we apply the
+              same concept to <b>daily EMS incident volume</b>.
+              A 7-day rolling average smooths noise, while the stacked
+              bars reveal the mix of call types&mdash;analogous to
+              tracking viral variants within total case counts.</p>
+              <p>Below: <b>Operational Reproduction Rate (Ro)</b>&mdash;
+              the week-over-week growth ratio. Like the epidemiological
+              <em>R</em>-number, values &gt;1.0 mean demand is
+              <b>growing</b>; &lt;1.0 means it is <b>contracting</b>.
+              Sustained Ro &gt; 1.0 = a ramp toward operational
+              surge.</p>
+            "))
+        ),
+
+        fluidRow(
+          box(title = "Operational Epi Curve (Daily Incidents by Type)",
+              status = "danger", solidHeader = TRUE, width = 12,
+              plotlyOutput("plt_epicurve", height = "400px"))
+        ),
+
+        fluidRow(
+          box(title = "Operational Ro (Week-over-Week Growth Rate)",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_growth_rate", height = "320px"),
+              HTML("<small>Red line = Ro &gt; 1.0 threshold. Sustained
+              periods above 1.0 signal compounding demand growth.</small>")),
+          box(title = "Day-of-Week Demand Pattern",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_dow_pattern", height = "320px"),
+              HTML("<small>Like tracking weekday vs. weekend case
+              reporting patterns in disease surveillance.</small>"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 3 -- Operational Map
+      # ====================================================================
+      tabItem(
+        tabName = "map",
+
+        fluidRow(
+          div(class = "epi-note",
+            HTML("
+              <h4>&#x1F5FA; Operational Surveillance Map</h4>
+              <p>Just as wastewater surveillance maps viral loads to
+              <b>specific treatment-plant catchment areas</b>, this map
+              overlays the operational load on Sugar Land's geography.
+              Fire stations function as 'sampling sites'; their
+              incident volumes and strain scores reveal which
+              neighborhoods are experiencing disproportionate demand&mdash;
+              potential 'hotspot zones' analogous to high-viral-load
+              sewersheds.</p>
+              <p><b>Interact:</b> Click stations for detail. Circle
+              size = incident volume. Color = strain level. Blue
+              markers = hospitals.</p>
+            "))
+        ),
+
+        fluidRow(
+          box(title = "Sugar Land Operational Surveillance Map",
+              status = "primary", solidHeader = TRUE, width = 12,
+              leafletOutput("map_stations", height = "550px"))
+        ),
+
+        fluidRow(
+          box(title = "Station Incident Volume (Ranked)",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_station_ranked", height = "300px")),
+          box(title = "Hospital Transport Volume & Avg Offload",
+              status = "warning", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_hospital_volume", height = "300px"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 4 -- Component Signals
+      # ====================================================================
+      tabItem(
+        tabName = "components",
+
+        fluidRow(
+          div(class = "epi-note",
+            HTML("
+              <h4>&#x1F4CA; Signal Decomposition</h4>
+              <p>Like monitoring different viral markers (RNA
+              concentrations, variant prevalence, positivity rates),
+              each component signal tells a different story about
+              community strain. <b>Divergence between signals can
+              reveal where the system is stressed</b>&mdash;e.g.,
+              response times rising while incident volume is flat
+              suggests capacity saturation, not demand change.</p>
+            "))
+        ),
+
+        fluidRow(
+          box(title = "EMS Incident Load (Weight: 0.40)",
+              status = "danger", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_ems_load", height = "300px"),
+              HTML("<small>Monthly dispatch count. Analogous to <b>total
+                   viral copies detected</b> in a sewershed.</small>")),
+          box(title = "Response Time Strain (Weight: 0.35)",
+              status = "warning", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_response", height = "300px"),
+              HTML("<small>Avg EMS response time. Analogous to <b>system
+                   processing delay</b>&mdash;when the pipeline is
+                   overloaded, throughput degrades.</small>"))
+        ),
+
+        fluidRow(
+          box(title = "Hospital Offload Delay (Weight: 0.25)",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_offload_comp", height = "300px"),
+              HTML("<small>Time between ambulance arrival and patient
+                   handoff. Analogous to <b>downstream hospital
+                   absorption capacity</b>.</small>")),
+          box(title = "All Signals Overlay (Normalized Z-Scores)",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_overlay", height = "300px"),
+              HTML("<small>Overlaid z-scores. Synchronized spikes =
+                   system-wide strain. Divergence = localized
+                   bottleneck.</small>"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 5 -- Spatial Hotspots
+      # ====================================================================
+      tabItem(
+        tabName = "spatial",
+
+        fluidRow(
+          div(class = "epi-note",
+            HTML("
+              <h4>&#x1F525; Operational Hotspot Analysis</h4>
+              <p>Which 'sampling sites' (fire stations) show the highest
+              strain, and when? This heatmap is the operational
+              equivalent of a <b>wastewater surveillance heatmap</b>
+              showing viral concentrations across treatment plants
+              over time.</p>
+            "))
+        ),
+
+        fluidRow(
+          box(title = "Station-Level Strain Heatmap (Monthly)",
+              status = "danger", solidHeader = TRUE, width = 12,
+              plotlyOutput("plt_station_heatmap", height = "380px"))
+        ),
+        fluidRow(
+          box(title = "Cumulative Incident Volume by Station",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_station_bar", height = "350px")),
+          box(title = "ZIP-Code Offload Analysis",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_zip_offload", height = "350px"))
+        ),
+        fluidRow(
+          box(title = "Shift-Level Workload Distribution",
+              status = "warning", solidHeader = TRUE, width = 12,
+              plotlyOutput("plt_shift", height = "320px"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 6 -- Surge Detection
+      # ====================================================================
+      tabItem(
+        tabName = "surge",
+
+        fluidRow(
+          div(class = "epi-note",
+            HTML("
+              <h4>&#x26A1; Surge Detection (Statistical Process Control)</h4>
+              <p>Using a rolling 4-week baseline, this algorithm
+              identifies weeks where incident volume exceeds
+              2&sigma; from the moving average&mdash;the same
+              statistical framework epidemiologists use for
+              <b>aberration detection</b> in syndromic surveillance
+              (e.g., CDC's EARS algorithm). A flagged week is an
+              'operational outbreak signal' warranting
+              investigation.</p>
+            "))
+        ),
+
+        fluidRow(
+          valueBoxOutput("vb_total_surges", width = 4),
+          valueBoxOutput("vb_last_surge",   width = 4),
+          valueBoxOutput("vb_max_zscore",   width = 4)
+        ),
+
+        fluidRow(
+          box(title = "Weekly Incident Volume with Surge Flags",
+              status = "danger", solidHeader = TRUE, width = 12,
+              plotlyOutput("plt_surge_timeline", height = "400px"))
+        ),
+
+        fluidRow(
+          box(title = "Hourly Demand Curve (All Incidents)",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_hourly", height = "300px")),
+          box(title = "Top 10 Incident Types",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_incident_types", height = "300px"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 7 -- Hospital Offload
+      # ====================================================================
+      tabItem(
+        tabName = "hospital",
+
+        fluidRow(
+          div(class = "epi-note",
+            HTML("
+              <h4>&#x1F3E5; Hospital Offload &mdash; Downstream Capacity</h4>
+              <p>Hospital offload time is the <b>last mile</b> of
+              emergency response: the delay between ambulance arrival
+              and patient handoff. Prolonged offloads pull ambulances
+              out of service, creating a cascade effect. This is
+              analogous to <b>testing turnaround time</b> in a
+              pandemic&mdash;a bottleneck that degrades the entire
+              surveillance pipeline.</p>
+            "))
+        ),
+
+        fluidRow(
+          box(title = "Offload Time Distribution",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_offload_hist", height = "350px")),
+          box(title = "Average Offload by Hospital",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_offload_hospital", height = "350px"))
+        ),
+        fluidRow(
+          box(title = "Monthly Offload Trend by Hospital",
+              status = "warning", solidHeader = TRUE, width = 12,
+              plotlyOutput("plt_offload_trend", height = "360px"))
+        ),
+        fluidRow(
+          box(title = "Offload by Disposition Type",
+              status = "danger", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_offload_disposition", height = "300px")),
+          box(title = "Offload by ZIP & Hospital (Bubble)",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_offload_bubble", height = "300px"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 8 -- Infrastructure Load
+      # ====================================================================
+      tabItem(
+        tabName = "infra",
+
+        fluidRow(
+          div(class = "epi-note",
+            HTML("
+              <h4>&#x1F527; Infrastructure Strain Signals</h4>
+              <p>Water-utility service requests and calls for service
+              provide a proxy for <b>infrastructure-level community
+              strain</b>. In the wastewater epidemiology analogy,
+              these are like monitoring <b>flow rates and turbidity
+              </b> alongside viral concentration&mdash;contextual
+              signals that help differentiate a true viral surge from
+              a dilution artifact. A spike in sewer complaints
+              alongside rising EMS demand may confirm systemic
+              stress rather than random variation.</p>
+            "))
+        ),
+
+        fluidRow(
+          box(title = "Water Utility Requests by Type",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_water_types", height = "350px")),
+          box(title = "Calls for Service by Nature (Dec 2023)",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_cfs_nature", height = "350px"))
+        ),
+        fluidRow(
+          box(title = "Water Requests by ZIP Code",
+              status = "warning", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_water_zip", height = "300px")),
+          box(title = "CFS Hourly Pattern (Dec 2023)",
+              status = "danger", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_cfs_hourly", height = "300px"))
+        ),
+        fluidRow(
+          box(title = "Daily Water Utility Request Volume",
+              status = "primary", solidHeader = TRUE, width = 12,
+              plotlyOutput("plt_water_daily", height = "280px"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 9 -- Correlation Lab
+      # ====================================================================
+      tabItem(
+        tabName = "correlation",
+
+        fluidRow(
+          div(class = "epi-note",
+            HTML("
+              <h4>&#x1F517; Cross-Signal Correlation Lab</h4>
+              <p>In wastewater epidemiology, analysts look for
+              <b>leading/lagging relationships</b> between viral
+              markers and clinical case counts. Here we examine
+              whether operational signals are correlated&mdash;a
+              prerequisite for building a <b>predictive early-warning
+              model</b>. If EMS load <em>leads</em> response-time
+              degradation by 1-2 months, the system has a built-in
+              early-warning window.</p>
+            "))
+        ),
+
+        fluidRow(
+          box(title = "Monthly Signal Correlation Matrix",
+              status = "primary", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_corr_matrix", height = "400px")),
+          box(title = "EMS Load vs Response Time",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_scatter_load_response", height = "400px"))
+        ),
+        fluidRow(
+          box(title = "Emergent % vs Offload Delay",
+              status = "warning", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_scatter_emergent_offload", height = "350px")),
+          box(title = "Dual-Axis: USI vs Response Time",
+              status = "danger", solidHeader = TRUE, width = 6,
+              plotlyOutput("plt_dual_axis", height = "350px"))
+        )
+      ),
+
+      # ====================================================================
+      # TAB 10 -- Data Explorer
+      # ====================================================================
+      tabItem(
+        tabName = "explorer",
+
+        fluidRow(
+          box(
+            title = "Interactive Data Explorer", width = 12,
+            status = "primary", solidHeader = TRUE,
+            selectInput("ds_select", "Choose Dataset:",
+                        choices = c(
+                          "USI Monthly Summary"    = "usi",
+                          "EMS Incidents (sample)" = "incidents",
+                          "Hospital Offload"       = "offload",
+                          "Calls for Service"      = "cfs",
+                          "Water Utility Requests" = "water",
+                          "Station-Level Strain"   = "station",
+                          "Weekly Surge Data"      = "weekly"
+                        ), selected = "usi"),
+            DTOutput("dt_explorer")
+          )
+        )
+      ),
+
+      # ====================================================================
+      # TAB 11 -- About / Methodology
+      # ====================================================================
+      tabItem(
+        tabName = "about",
+
+        fluidRow(
+          box(
+            title = "Methodology & Concept", width = 12,
+            status = "primary", solidHeader = TRUE,
+            HTML("
+              <h3>Municipal Operational Surveillance Prototype</h3>
+              <h4><em>Inspired by Wastewater Epidemiology</em></h4>
+              <hr>
+
+              <h4>The Vision</h4>
+              <p>This project was born from a fascination with the
+              <b>Houston Wastewater Epidemiology dashboard</b>&mdash;a
+              collaboration between the City of Houston, Rice University,
+              and the Houston Health Department. While viral RNA in sewers
+              is a brilliant 'invisible' signal, the 'visible' signals of
+              community strain are often hiding in plain sight within
+              municipal datasets.</p>
+
+              <p>This prototype explores whether we can use operational
+              'loads' (EMS calls, response delays, hospital offloads)
+              the same way epidemiologists use viral loads:
+              <b>to detect surges before they become crises.</b></p>
+
+              <hr>
+
+              <h4>The Solution &mdash; Urban Strain Index (USI)</h4>
+              <p>Instead of viewing 911 calls or utility requests as
+              isolated incidents, this project integrates them into a
+              <b>Composite Urban Strain Index</b>. The model:</p>
+              <ol>
+                <li><b>Normalizes</b> each signal against its historical
+                    baseline using z-scores (just as viral concentrations
+                    are compared against baseline levels)</li>
+                <li><b>Weights</b> the components by epidemiological
+                    significance</li>
+                <li><b>Composites</b> them into a single risk score</li>
+                <li><b>Applies threshold-based classification</b>
+                    (Normal/Elevated/High/Critical)</li>
+              </ol>
+
+              <table class='table table-bordered table-striped'>
+                <thead>
+                  <tr>
+                    <th>Component</th>
+                    <th>Weight</th>
+                    <th>Epidemiological Analogy</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>EMS Incident Load</td>
+                    <td>0.40</td>
+                    <td>Total viral copies (demand volume)</td>
+                  </tr>
+                  <tr>
+                    <td>Response Time Strain</td>
+                    <td>0.35</td>
+                    <td>Processing delay (capacity saturation)</td>
+                  </tr>
+                  <tr>
+                    <td>Hospital Offload Delay</td>
+                    <td>0.25</td>
+                    <td>Downstream processing (hospital absorption)</td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <h4>Key Innovations</h4>
+              <ul>
+                <li><b>Epidemic Curve for Operations:</b> Daily incident
+                    histogram styled as a classic epi curve, revealing
+                    outbreak-like demand surges</li>
+                <li><b>Operational Ro (Reproduction Rate):</b> Week-over-
+                    week growth ratio analogous to the epidemiological R
+                    number&mdash;values &gt;1.0 signal compounding demand</li>
+                <li><b>Spatial Surveillance Map:</b> Fire stations as
+                    'sewershed sampling sites'&mdash;mapping operational
+                    load geographically to identify hotspot zones</li>
+                <li><b>Surge Detection via SPC:</b> Statistical process
+                    control (rolling z-score) for automated outbreak
+                    flagging, inspired by CDC's EARS algorithm</li>
+              </ul>
+
+              <h4>Risk Thresholds</h4>
+              <table class='table table-bordered'>
+                <thead>
+                  <tr><th>Level</th><th>USI Range</th>
+                      <th>Interpretation</th><th>Action</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span style='color:#27ae60'>&#9679;</span>
+                        Normal</td>
+                    <td>&lt; 0</td>
+                    <td>Below historical average</td>
+                    <td>Routine operations</td>
+                  </tr>
+                  <tr>
+                    <td><span style='color:#f1c40f'>&#9679;</span>
+                        Elevated</td>
+                    <td>0 &ndash; 0.75</td>
+                    <td>Above average</td>
+                    <td>Monitor trends closely</td>
+                  </tr>
+                  <tr>
+                    <td><span style='color:#e67e22'>&#9679;</span>
+                        High</td>
+                    <td>0.75 &ndash; 1.5</td>
+                    <td>Significant strain</td>
+                    <td>Prepare surge resources</td>
+                  </tr>
+                  <tr>
+                    <td><span style='color:#e74c3c'>&#9679;</span>
+                        Critical</td>
+                    <td>&gt; 1.5</td>
+                    <td>Surge conditions</td>
+                    <td>Activate contingency plan</td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <hr>
+
+              <h4>The Benefit</h4>
+              <p>The primary beneficiaries are <b>Emergency Management
+              Directors</b> and <b>Public Health Officials</b>. By
+              applying surveillance logic to operational data, Sugar Land
+              can shift from a reactive 'respond-as-they-call' posture
+              to a proactive 'surge-ready' posture&mdash;identifying
+              exactly which neighborhoods are experiencing a 'viral-like'
+              spread of operational demand and allocating resources
+              before the system breaks.</p>
+
+              <hr>
+
+              <h4>Data Sources (Sugar Land Open Data)</h4>
+              <ul>
+                <li><b>Emergency Services Incident Calls</b> &mdash;
+                    Jan 2023 &ndash; Sep 2024 (~25,000 records)</li>
+                <li><b>EMS Average Response Times</b> &mdash;
+                    Jan 2023 &ndash; Nov 2025 (monthly)</li>
+                <li><b>Hospital Offload Times</b> &mdash;
+                    2023 (~4,500 records)</li>
+                <li><b>Calls for Service</b> &mdash;
+                    Dec 2023 (~4,200 records)</li>
+                <li><b>Water Utility Service Requests</b> &mdash;
+                    Oct 2023 (~1,500 records)</li>
+                <li><b>NAC/RAC Activity Center Boundaries</b> &mdash;
+                    14 zones</li>
+              </ul>
+
+              <h4>Recommended Additional Datasets</h4>
+              <ol>
+                <li><b>Crime / Police Incident Reports (multi-year)</b>
+                    &mdash; extends CFS for temporal depth</li>
+                <li><b>Building Permits &amp; Development Activity</b>
+                    &mdash; population-growth pressure indicator</li>
+                <li><b>Code Enforcement Complaints</b> &mdash;
+                    infrastructure-decay proxy signal</li>
+                <li><b>Census Tract Population (ACS)</b> &mdash;
+                    per-capita normalization of rates</li>
+                <li><b>Traffic Volume / Counts</b> &mdash; mobility
+                    stress correlated with MVA frequency</li>
+                <li><b>311 / Non-Emergency Service Requests</b> &mdash;
+                    broad community demand signal</li>
+                <li><b>Flu / COVID Surveillance (TX DSHS)</b> &mdash;
+                    direct health signal for cross-correlation</li>
+                <li><b>Weather Data (NOAA)</b> &mdash;
+                    environmental stressor overlay (heat &rarr; EMS)</li>
+              </ol>
+
+              <hr>
+              <p><em>Built with R Shiny &bull; Data from Sugar Land, TX
+              Open Data Portal &bull; Concept inspired by Houston
+              Wastewater Epidemiology (City of Houston &times; Rice
+              University &times; Houston Health Dept.)</em></p>
+            ")
+          )
+        )
+      )
+
+    ) # end tabItems
+  )   # end dashboardBody
+)     # end dashboardPage
+
+
+# ============================================================================
+# SERVER
+# ============================================================================
+
+server <- function(input, output, session) {
+
+  # -- Value Boxes -----------------------------------------------------------
+
+  output$vb_current_usi <- renderValueBox({
+    latest <- tail(usi_data %>% filter(!is.na(USI)), 1)
+    valueBox(
+      round(latest$USI, 2),
+      paste("Current USI -", latest$risk_level),
+      icon  = icon("heartbeat"),
+      color = risk_box_color(as.character(latest$risk_level))
+    )
+  })
+
+  output$vb_trend <- renderValueBox({
+    recent <- tail(usi_data %>% filter(!is.na(USI)), 3)
+    if (nrow(recent) >= 2) {
+      delta     <- recent$USI[nrow(recent)] - recent$USI[1]
+      direction <- ifelse(delta > 0, "Rising", "Declining")
+      clr       <- ifelse(delta > 0, "red", "green")
+    } else {
+      direction <- "-"; delta <- 0; clr <- "blue"
+    }
+    valueBox(
+      paste(direction, sprintf("(%+.2f)", delta)),
+      "3-Month Trend",
+      icon  = icon("chart-line"),
+      color = clr
+    )
+  })
+
+  output$vb_peak_month <- renderValueBox({
+    peak <- usi_data %>% filter(!is.na(USI)) %>% slice_max(USI, n = 1)
+    valueBox(
+      format(peak$month, "%b %Y"),
+      paste0("Peak Strain (USI ", round(peak$USI, 2), ")"),
+      icon  = icon("fire"),
+      color = "red"
+    )
+  })
+
+  output$vb_months_elevated <- renderValueBox({
+    n_elev <- sum(usi_data$USI > 0, na.rm = TRUE)
+    total  <- sum(!is.na(usi_data$USI))
+    valueBox(
+      paste0(n_elev, " / ", total),
+      "Months Above Baseline",
+      icon  = icon("calendar-check"),
+      color = "yellow"
+    )
+  })
+
+  output$vb_total_surges <- renderValueBox({
+    n <- sum(weekly_incidents$surge, na.rm = TRUE)
+    valueBox(n, "Detected Surge Weeks", icon = icon("bolt"), color = "red")
+  })
+
+  output$vb_last_surge <- renderValueBox({
+    surges <- weekly_incidents %>% filter(surge == TRUE)
+    last   <- if (nrow(surges) > 0) format(max(surges$week), "%b %d, %Y") else "None"
+    valueBox(last, "Most Recent Surge", icon = icon("calendar"), color = "orange")
+  })
+
+  output$vb_max_zscore <- renderValueBox({
+    maxz <- max(weekly_incidents$z_score, na.rm = TRUE)
+    valueBox(round(maxz, 2), "Peak Z-Score", icon = icon("chart-bar"), color = "yellow")
+  })
+
+  # -- TAB 1: USI plots -----------------------------------------------------
+
+  output$plt_usi_timeline <- renderPlotly({
+    df <- usi_data %>% filter(!is.na(USI))
+    p <- ggplot(df, aes(x = month, y = USI)) +
+      annotate("rect", xmin = min(df$month), xmax = max(df$month),
+               ymin = THRESH_CRITICAL, ymax = Inf,
+               fill = "#e74c3c", alpha = 0.08) +
+      annotate("rect", xmin = min(df$month), xmax = max(df$month),
+               ymin = THRESH_HIGH, ymax = THRESH_CRITICAL,
+               fill = "#e67e22", alpha = 0.08) +
+      annotate("rect", xmin = min(df$month), xmax = max(df$month),
+               ymin = THRESH_ELEVATED, ymax = THRESH_HIGH,
+               fill = "#f1c40f", alpha = 0.08) +
+      annotate("rect", xmin = min(df$month), xmax = max(df$month),
+               ymin = -Inf, ymax = THRESH_ELEVATED,
+               fill = "#27ae60", alpha = 0.08) +
+      geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+      geom_line(color = "#2c3e50", linewidth = 1.1) +
+      geom_point(aes(color = risk_level), size = 3) +
+      scale_color_manual(values = risk_colors, name = "Risk Level",
+                         drop = FALSE) +
+      labs(x = NULL, y = "Urban Strain Index (USI)") +
+      theme_minimal(base_size = 13) +
+      theme(legend.position = "bottom")
+
+    ggplotly(p, tooltip = c("x", "y", "colour")) %>%
+      layout(legend = list(orientation = "h", y = -0.15))
+  })
+
+  output$plt_usi_decomp <- renderPlotly({
+    df <- usi_data %>%
+      filter(!is.na(USI)) %>%
+      transmute(
+        month,
+        `EMS Load (x0.40)`      = z_ems_load * W_EMS_LOAD,
+        `Response Time (x0.35)` = z_response_time * W_RESPONSE_TIME,
+        `Offload Delay (x0.25)` = z_offload_delay * W_OFFLOAD_DELAY
+      ) %>%
+      pivot_longer(-month, names_to = "component", values_to = "contribution")
+
+    p <- ggplot(df, aes(x = month, y = contribution, fill = component)) +
+      geom_area(alpha = 0.75, position = "stack") +
+      geom_hline(yintercept = 0, linetype = "dashed") +
+      scale_fill_manual(values = c("#e74c3c", "#f39c12", "#3498db")) +
+      labs(x = NULL, y = "Weighted Z-Score Contribution", fill = NULL) +
+      theme_minimal(base_size = 12) +
+      theme(legend.position = "bottom")
+
+    ggplotly(p) %>% layout(legend = list(orientation = "h", y = -0.22))
+  })
+
+  output$plt_risk_calendar <- renderPlotly({
+    df <- usi_data %>%
+      filter(!is.na(USI)) %>%
+      mutate(yr = factor(year(month)),
+             mo = month(month, label = TRUE))
+
+    p <- ggplot(df, aes(x = mo, y = yr, fill = USI)) +
+      geom_tile(color = "white", linewidth = 1) +
+      geom_text(aes(label = round(USI, 1)), color = "white", size = 3.5) +
+      scale_fill_gradient2(
+        low = "#27ae60", mid = "#f39c12", high = "#e74c3c",
+        midpoint = THRESH_HIGH, name = "USI"
+      ) +
+      labs(x = NULL, y = NULL) +
+      theme_minimal(base_size = 12) +
+      theme(panel.grid = element_blank())
+
+    ggplotly(p)
+  })
+
+  # -- TAB 2: Epidemic Curve plots -------------------------------------------
+
+  output$plt_epicurve <- renderPlotly({
+    df_long <- epi_curve %>%
+      select(date, `EMS Calls` = ems_calls, `Motor Vehicle` = mva,
+             `Medical Assist` = medical, Other = other) %>%
+      pivot_longer(-date, names_to = "type", values_to = "count")
+
+    p <- ggplot() +
+      geom_col(data = df_long, aes(x = date, y = count, fill = type),
+               position = "stack", width = 1) +
+      geom_line(data = epi_curve, aes(x = date, y = roll7),
+                color = "#2c3e50", linewidth = 1, linetype = "solid") +
+      scale_fill_manual(
+        values = c("EMS Calls" = "#e74c3c", "Motor Vehicle" = "#e67e22",
+                   "Medical Assist" = "#3498db", "Other" = "#95a5a6")
+      ) +
+      labs(x = NULL, y = "Daily Incidents", fill = NULL,
+           caption = "Black line = 7-day rolling average") +
+      theme_minimal(base_size = 13) +
+      theme(legend.position = "bottom")
+
+    ggplotly(p) %>% layout(legend = list(orientation = "h", y = -0.15))
+  })
+
+  output$plt_growth_rate <- renderPlotly({
+    df <- weekly_growth %>% filter(!is.na(growth_rate))
+    p <- ggplot(df, aes(x = week, y = growth_rate)) +
+      geom_hline(yintercept = 1.0, color = "#e74c3c", linewidth = 1,
+                 linetype = "dashed") +
+      geom_line(color = "#2c3e50", linewidth = 0.8) +
+      geom_point(aes(color = growth_rate > 1), size = 2) +
+      scale_color_manual(values = c("TRUE" = "#e74c3c", "FALSE" = "#27ae60"),
+                         guide = "none") +
+      annotate("text", x = min(df$week), y = 1.05,
+               label = "Ro = 1.0 (stable)", hjust = 0, size = 3,
+               color = "#e74c3c") +
+      labs(x = NULL, y = "Operational Ro (growth ratio)") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_dow_pattern <- renderPlotly({
+    df <- incidents %>%
+      filter(!is.na(date)) %>%
+      mutate(dow = wday(date, label = TRUE, abbr = TRUE)) %>%
+      group_by(dow) %>%
+      summarise(
+        avg = n() / n_distinct(date),
+        emergent_pct = round(100 * mean(Priority == "Emergent", na.rm = TRUE), 1),
+        .groups = "drop"
+      )
+
+    p <- ggplot(df, aes(x = dow, y = avg, fill = emergent_pct)) +
+      geom_col(alpha = 0.85) +
+      scale_fill_gradient(low = "#3498db", high = "#e74c3c",
+                          name = "% Emergent") +
+      labs(x = NULL, y = "Avg Incidents / Day") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  # -- TAB 3: Map ------------------------------------------------------------
+
+  output$map_stations <- renderLeaflet({
+
+    # Merge strain data with station geo
+    map_data <- station_totals %>% filter(!is.na(lat))
+
+    # Determine color based on latest strain if available
+    map_data <- map_data %>%
+      left_join(
+        station_strain_latest %>%
+          select(station_label, strain, risk_level),
+        by = "station_label"
+      ) %>%
+      mutate(
+        risk_level = ifelse(is.na(risk_level), "Normal", risk_level),
+        marker_color = case_when(
+          risk_level == "Critical" ~ "red",
+          risk_level == "High"     ~ "orange",
+          risk_level == "Elevated" ~ "cadetblue",
+          TRUE                     ~ "green"
+        ),
+        popup_text = paste0(
+          "<b>", name, "</b><br>",
+          address, "<br><hr>",
+          "<b>Total Incidents:</b> ", format(total_incidents, big.mark = ","), "<br>",
+          "<b>Emergent:</b> ", format(emergent, big.mark = ","),
+          " (", emergent_pct, "%)<br>",
+          "<b>Latest Strain Score:</b> ", round(strain, 2), "<br>",
+          "<b>Risk Level:</b> <span style='color:",
+          risk_colors[risk_level], ";font-weight:bold'>",
+          risk_level, "</span>"
+        )
+      )
+
+    # Hospital popup data
+    hosp_data <- hospital_geo %>%
+      left_join(hospital_totals, by = c("name" = "hospital"))
+
+    hosp_data$popup_text <- paste0(
+      "<b>", hosp_data$name, "</b><br>",
+      "<b>Transports:</b> ",
+      ifelse(is.na(hosp_data$transports), "N/A",
+             format(hosp_data$transports, big.mark = ",")), "<br>",
+      "<b>Avg Offload:</b> ",
+      ifelse(is.na(hosp_data$avg_offload), "N/A",
+             paste0(hosp_data$avg_offload, " min"))
+    )
+
+    # Build map
+    leaflet() %>%
+      addProviderTiles(providers$CartoDB.DarkMatter,
+                       options = providerTileOptions(opacity = 0.9)) %>%
+      setView(lng = -95.625, lat = 29.585, zoom = 13) %>%
+
+      # ZIP code circles (background)
+      addCircles(
+        data = zip_incident_density %>% filter(!is.na(lat)),
+        lng = ~lng, lat = ~lat,
+        radius = ~sqrt(transports) * 50,
+        color = "#48cae4", fillColor = "#48cae4",
+        fillOpacity = 0.15, weight = 1,
+        popup = ~paste0("<b>ZIP ", zip, "</b><br>Transports: ", transports,
+                        "<br>Avg Offload: ", avg_offload, " min"),
+        group = "ZIP Zones"
+      ) %>%
+
+      # Fire stations (sized by volume, colored by risk)
+      addCircleMarkers(
+        data = map_data,
+        lng = ~lng, lat = ~lat,
+        radius = ~pmax(sqrt(total_incidents / 50), 8),
+        color = ~marker_color,
+        fillColor = ~marker_color,
+        fillOpacity = 0.7,
+        weight = 2,
+        popup = ~popup_text,
+        label = ~station_label,
+        group = "Fire Stations"
+      ) %>%
+
+      # Hospitals
+      addAwesomeMarkers(
+        data = hosp_data %>% filter(!is.na(lat)),
+        lng = ~lng, lat = ~lat,
+        popup = ~popup_text,
+        label = ~name,
+        icon = awesomeIcons(
+          icon = "plus-sign",
+          markerColor = "blue",
+          library = "glyphicon"
+        ),
+        group = "Hospitals"
+      ) %>%
+
+      # Legend
+      addLegend(
+        position = "bottomright",
+        colors   = c("#27ae60", "#48cae4", "#e67e22", "#e74c3c", "#2b83ba"),
+        labels   = c("Normal Strain", "Elevated Strain",
+                      "High Strain", "Critical Strain", "Hospital"),
+        title    = "Operational Status",
+        opacity  = 0.8
+      ) %>%
+
+      addLayersControl(
+        overlayGroups = c("Fire Stations", "Hospitals", "ZIP Zones"),
+        options = layersControlOptions(collapsed = FALSE)
+      )
+  })
+
+  output$plt_station_ranked <- renderPlotly({
+    df <- station_totals %>%
+      filter(!is.na(station_label)) %>%
+      arrange(desc(total_incidents))
+
+    p <- ggplot(df, aes(x = reorder(station_label, total_incidents),
+                        y = total_incidents)) +
+      geom_col(aes(fill = emergent_pct), alpha = 0.85) +
+      scale_fill_gradient(low = "#3498db", high = "#e74c3c",
+                          name = "% Emergent") +
+      coord_flip() +
+      labs(x = NULL, y = "Total Incidents (Jan 2023 - Sep 2024)") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_hospital_volume <- renderPlotly({
+    df <- hospital_totals %>% filter(!is.na(hospital))
+
+    p <- ggplot(df, aes(x = reorder(hospital, transports),
+                        y = transports, fill = avg_offload)) +
+      geom_col(alpha = 0.85) +
+      scale_fill_gradient(low = "#2ecc71", high = "#e74c3c",
+                          name = "Avg Offload\n(min)") +
+      coord_flip() +
+      labs(x = NULL, y = "Total Transports") +
+      theme_minimal(base_size = 11)
+    ggplotly(p)
+  })
+
+  # -- TAB 4: Component plots ------------------------------------------------
+
+  output$plt_ems_load <- renderPlotly({
+    df <- usi_data %>% filter(!is.na(ems_dispatches))
+    p <- ggplot(df, aes(x = month, y = ems_dispatches)) +
+      geom_col(fill = "#e74c3c", alpha = 0.7) +
+      geom_smooth(method = "loess", se = FALSE, color = "#2c3e50",
+                  span = 0.5, linewidth = 1) +
+      labs(x = NULL, y = "Dispatches") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_response <- renderPlotly({
+    avg_resp <- mean(ems_response$response_decimal, na.rm = TRUE)
+    p <- ggplot(ems_response, aes(x = date, y = response_decimal)) +
+      geom_line(color = "#e67e22", linewidth = 1) +
+      geom_point(color = "#e67e22", size = 2) +
+      geom_hline(yintercept = avg_resp, linetype = "dashed", color = "gray50") +
+      annotate("text", x = min(ems_response$date), y = avg_resp + 0.12,
+               label = paste0("Avg: ", round(avg_resp, 1), " min"),
+               hjust = 0, size = 3, color = "gray50") +
+      labs(x = NULL, y = "Minutes") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_offload_comp <- renderPlotly({
+    df <- monthly_offload
+    p <- ggplot(df, aes(x = month)) +
+      geom_ribbon(aes(ymin = med_offload, ymax = p90_offload),
+                  fill = "#3498db", alpha = 0.2) +
+      geom_line(aes(y = avg_offload), color = "#3498db", linewidth = 1) +
+      geom_line(aes(y = med_offload), color = "#2ecc71", linetype = "dashed") +
+      labs(x = NULL, y = "Minutes",
+           caption = "Blue = Mean, Green dashed = Median, Shaded = Median to P90") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_overlay <- renderPlotly({
+    df <- usi_data %>%
+      filter(!is.na(USI)) %>%
+      transmute(month,
+                `EMS Load`      = z_ems_load,
+                `Response Time` = z_response_time,
+                `Offload Delay` = z_offload_delay) %>%
+      pivot_longer(-month, names_to = "signal", values_to = "zscore")
+
+    p <- ggplot(df, aes(x = month, y = zscore, color = signal)) +
+      geom_line(linewidth = 1) +
+      geom_hline(yintercept = 0, linetype = "dashed", color = "gray70") +
+      scale_color_manual(values = c("#e74c3c", "#f39c12", "#3498db")) +
+      labs(x = NULL, y = "Z-Score", color = NULL) +
+      theme_minimal(base_size = 12) +
+      theme(legend.position = "bottom")
+    ggplotly(p) %>% layout(legend = list(orientation = "h", y = -0.22))
+  })
+
+  # -- TAB 5: Spatial --------------------------------------------------------
+
+  output$plt_station_heatmap <- renderPlotly({
+    df <- station_strain %>%
+      mutate(yr_mo = format(month, "%Y-%m"),
+             stn   = str_extract(station_label, "Station \\d+")) %>%
+      filter(!is.na(stn))
+
+    p <- ggplot(df, aes(x = yr_mo, y = stn, fill = strain)) +
+      geom_tile(color = "white") +
+      scale_fill_gradient2(
+        low = "#27ae60", mid = "#f39c12", high = "#e74c3c",
+        midpoint = 0, name = "Strain"
+      ) +
+      labs(x = NULL, y = NULL) +
+      theme_minimal(base_size = 11) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1),
+            panel.grid = element_blank())
+    ggplotly(p)
+  })
+
+  output$plt_station_bar <- renderPlotly({
+    df <- incidents %>%
+      filter(!is.na(station_label)) %>%
+      group_by(station_label) %>%
+      summarise(Total = n(),
+                Emergent = sum(Priority == "Emergent", na.rm = TRUE),
+                .groups = "drop") %>%
+      arrange(desc(Total))
+
+    p <- ggplot(df, aes(x = reorder(station_label, Total), y = Total)) +
+      geom_col(fill = "#3498db", alpha = 0.75) +
+      geom_col(aes(y = Emergent), fill = "#e74c3c", alpha = 0.70) +
+      coord_flip() +
+      labs(x = NULL, y = "Incidents (red = Emergent)") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_zip_offload <- renderPlotly({
+    df <- offload %>%
+      filter(!is.na(zip)) %>%
+      group_by(zip) %>%
+      summarise(avg = mean(offload_minutes, na.rm = TRUE),
+                n = n(), .groups = "drop")
+
+    p <- ggplot(df, aes(x = reorder(zip, avg), y = avg, size = n)) +
+      geom_point(color = "#e74c3c", alpha = 0.7) +
+      coord_flip() +
+      labs(x = "ZIP Code", y = "Avg Offload (min)", size = "Transports") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_shift <- renderPlotly({
+    df <- incidents %>%
+      filter(!is.na(station_label), !is.na(Shift)) %>%
+      group_by(station_label, Shift) %>%
+      summarise(n = n(), .groups = "drop")
+
+    p <- ggplot(df, aes(x = station_label, y = n, fill = Shift)) +
+      geom_col(position = "dodge") +
+      scale_fill_brewer(palette = "Set2") +
+      labs(x = NULL, y = "Incidents") +
+      theme_minimal(base_size = 12) +
+      theme(axis.text.x = element_text(angle = 30, hjust = 1))
+    ggplotly(p)
+  })
+
+  # -- TAB 6: Surge ----------------------------------------------------------
+
+  output$plt_surge_timeline <- renderPlotly({
+    df <- weekly_incidents %>% filter(!is.na(z_score))
+
+    p <- ggplot(df, aes(x = week, y = count)) +
+      geom_ribbon(aes(ymin = pmax(roll_mean - SURGE_SIGMA * roll_sd, 0),
+                      ymax = roll_mean + SURGE_SIGMA * roll_sd),
+                  fill = "gray80", alpha = 0.4) +
+      geom_line(aes(y = roll_mean), color = "gray50", linetype = "dashed") +
+      geom_line(color = "#2c3e50", linewidth = 0.8) +
+      geom_point(data = df %>% filter(surge),
+                 color = "#e74c3c", size = 4, shape = 18) +
+      labs(x = NULL, y = "Weekly Incidents",
+           subtitle = "Red diamonds = surge weeks (>2sd). Gray band = expected range.") +
+      theme_minimal(base_size = 13)
+    ggplotly(p)
+  })
+
+  output$plt_hourly <- renderPlotly({
+    df <- incidents %>%
+      filter(!is.na(hour)) %>%
+      group_by(hour) %>%
+      summarise(avg = n() / n_distinct(date), .groups = "drop")
+
+    p <- ggplot(df, aes(x = hour, y = avg)) +
+      geom_area(fill = "#3498db", alpha = 0.25) +
+      geom_line(color = "#3498db", linewidth = 1) +
+      scale_x_continuous(breaks = seq(0, 23, 3)) +
+      labs(x = "Hour of Day", y = "Avg Incidents / Day") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_incident_types <- renderPlotly({
+    df <- incidents %>%
+      group_by(Incident.Type) %>%
+      summarise(n = n(), .groups = "drop") %>%
+      arrange(desc(n)) %>%
+      head(10) %>%
+      mutate(Incident.Type = str_trunc(Incident.Type, 42))
+
+    p <- ggplot(df, aes(x = reorder(Incident.Type, n), y = n)) +
+      geom_col(fill = "#9b59b6", alpha = 0.8) +
+      coord_flip() +
+      labs(x = NULL, y = "Count") +
+      theme_minimal(base_size = 11)
+    ggplotly(p)
+  })
+
+  # -- TAB 7: Hospital -------------------------------------------------------
+
+  output$plt_offload_hist <- renderPlotly({
+    med_val <- median(offload$offload_minutes, na.rm = TRUE)
+    p <- ggplot(offload, aes(x = offload_minutes)) +
+      geom_histogram(bins = 40, fill = "#3498db", alpha = 0.7, color = "white") +
+      geom_vline(xintercept = med_val, color = "#e74c3c",
+                 linetype = "dashed", linewidth = 1) +
+      annotate("text", x = med_val + 3, y = Inf,
+               label = paste0("Median: ", round(med_val, 1), " min"),
+               vjust = 2, hjust = 0, color = "#e74c3c", size = 3.5) +
+      labs(x = "Offload Time (min)", y = "Count") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_offload_hospital <- renderPlotly({
+    df <- offload %>%
+      filter(!is.na(hospital)) %>%
+      group_by(hospital) %>%
+      summarise(avg = mean(offload_minutes, na.rm = TRUE),
+                med = median(offload_minutes, na.rm = TRUE),
+                n = n(), .groups = "drop")
+
+    p <- ggplot(df, aes(x = reorder(hospital, avg), y = avg)) +
+      geom_col(fill = "#e67e22", alpha = 0.8) +
+      geom_point(aes(y = med), color = "#2c3e50", size = 3, shape = 18) +
+      coord_flip() +
+      labs(x = NULL, y = "Minutes (bar=mean, diamond=median)") +
+      theme_minimal(base_size = 11)
+    ggplotly(p)
+  })
+
+  output$plt_offload_trend <- renderPlotly({
+    df <- offload %>%
+      filter(!is.na(hospital)) %>%
+      group_by(month, hospital) %>%
+      summarise(avg = mean(offload_minutes, na.rm = TRUE), .groups = "drop")
+
+    p <- ggplot(df, aes(x = month, y = avg, color = hospital)) +
+      geom_line(linewidth = 1) +
+      geom_point(size = 2) +
+      labs(x = NULL, y = "Avg Offload (min)", color = "Hospital") +
+      theme_minimal(base_size = 12) +
+      theme(legend.position = "bottom")
+    ggplotly(p) %>% layout(legend = list(orientation = "h", y = -0.22))
+  })
+
+  output$plt_offload_disposition <- renderPlotly({
+    df <- offload %>%
+      group_by(Disposition) %>%
+      summarise(avg = mean(offload_minutes, na.rm = TRUE),
+                n = n(), .groups = "drop") %>%
+      filter(!is.na(Disposition))
+
+    p <- ggplot(df, aes(x = reorder(Disposition, avg), y = avg, size = n)) +
+      geom_point(color = "#8e44ad", alpha = 0.7) +
+      coord_flip() +
+      labs(x = NULL, y = "Avg Offload (min)", size = "Count") +
+      theme_minimal(base_size = 11)
+    ggplotly(p)
+  })
+
+  output$plt_offload_bubble <- renderPlotly({
+    df <- offload %>%
+      filter(!is.na(hospital), !is.na(zip)) %>%
+      group_by(zip, hospital) %>%
+      summarise(avg = mean(offload_minutes, na.rm = TRUE),
+                n = n(), .groups = "drop")
+
+    p <- ggplot(df, aes(x = zip, y = hospital, size = n, color = avg)) +
+      geom_point(alpha = 0.7) +
+      scale_color_gradient(low = "#2ecc71", high = "#e74c3c", name = "Avg min") +
+      labs(x = "ZIP Code", y = NULL, size = "Transports") +
+      theme_minimal(base_size = 11) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+    ggplotly(p)
+  })
+
+  # -- TAB 8: Infrastructure -------------------------------------------------
+
+  output$plt_water_types <- renderPlotly({
+    df <- water %>%
+      group_by(category) %>%
+      summarise(n = n(), .groups = "drop") %>%
+      arrange(desc(n))
+
+    p <- ggplot(df, aes(x = reorder(category, n), y = n)) +
+      geom_col(fill = "#1abc9c", alpha = 0.8) +
+      coord_flip() +
+      labs(x = NULL, y = "Requests") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_cfs_nature <- renderPlotly({
+    df <- cfs %>%
+      filter(!is.na(nature)) %>%
+      group_by(nature) %>%
+      summarise(n = n(), .groups = "drop") %>%
+      arrange(desc(n)) %>%
+      head(15)
+
+    p <- ggplot(df, aes(x = reorder(nature, n), y = n)) +
+      geom_col(fill = "#8e44ad", alpha = 0.8) +
+      coord_flip() +
+      labs(x = NULL, y = "Count") +
+      theme_minimal(base_size = 11)
+    ggplotly(p)
+  })
+
+  output$plt_water_zip <- renderPlotly({
+    df <- water %>%
+      filter(!is.na(zip)) %>%
+      group_by(zip) %>%
+      summarise(n = n(), .groups = "drop") %>%
+      arrange(desc(n))
+
+    p <- ggplot(df, aes(x = reorder(zip, n), y = n)) +
+      geom_col(fill = "#2980b9", alpha = 0.8) +
+      coord_flip() +
+      labs(x = "ZIP Code", y = "Requests") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_cfs_hourly <- renderPlotly({
+    df <- cfs %>%
+      filter(!is.na(hour)) %>%
+      group_by(hour) %>%
+      summarise(n = n(), .groups = "drop")
+
+    p <- ggplot(df, aes(x = hour, y = n)) +
+      geom_area(fill = "#8e44ad", alpha = 0.25) +
+      geom_line(color = "#8e44ad", linewidth = 1) +
+      scale_x_continuous(breaks = seq(0, 23, 3)) +
+      labs(x = "Hour of Day", y = "CFS Count") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_water_daily <- renderPlotly({
+    df <- water %>%
+      filter(!is.na(date)) %>%
+      group_by(date) %>%
+      summarise(n = n(), .groups = "drop")
+
+    p <- ggplot(df, aes(x = date, y = n)) +
+      geom_col(fill = "#1abc9c", alpha = 0.7) +
+      geom_smooth(method = "loess", se = FALSE, color = "#2c3e50",
+                  span = 0.3, linewidth = 1) +
+      labs(x = NULL, y = "Daily Requests") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  # -- TAB 9: Correlation ---------------------------------------------------
+
+  output$plt_corr_matrix <- renderPlotly({
+    corr_df <- usi_data %>%
+      filter(!is.na(USI)) %>%
+      select(
+        `EMS Dispatches`  = ems_dispatches,
+        `Response Time`   = response_decimal,
+        `Offload Delay`   = avg_offload,
+        `Emergent %`      = emergent_pct,
+        USI
+      ) %>%
+      drop_na()
+
+    if (nrow(corr_df) < 3) {
+      plot_ly() %>% add_annotations(text = "Insufficient data",
+                                    showarrow = FALSE)
+    } else {
+      cm <- cor(corr_df, use = "pairwise.complete.obs")
+      plot_ly(
+        x = colnames(cm), y = colnames(cm), z = cm,
+        type = "heatmap",
+        colorscale = list(c(0, "#3498db"), c(0.5, "#ecf0f1"), c(1, "#e74c3c")),
+        zmin = -1, zmax = 1
+      ) %>%
+        layout(
+          xaxis = list(tickangle = 45),
+          yaxis = list(autorange = "reversed")
+        )
+    }
+  })
+
+  output$plt_scatter_load_response <- renderPlotly({
+    df <- usi_data %>% filter(!is.na(ems_dispatches), !is.na(response_decimal))
+
+    p <- ggplot(df, aes(x = ems_dispatches, y = response_decimal,
+                        color = risk_level)) +
+      geom_point(size = 3, alpha = 0.7) +
+      geom_smooth(method = "lm", se = TRUE, color = "gray40",
+                  linetype = "dashed") +
+      scale_color_manual(values = risk_colors) +
+      labs(x = "EMS Dispatches", y = "Avg Response (min)", color = "Risk") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_scatter_emergent_offload <- renderPlotly({
+    df <- usi_data %>% filter(!is.na(emergent_pct), !is.na(avg_offload))
+
+    p <- ggplot(df, aes(x = emergent_pct, y = avg_offload)) +
+      geom_point(size = 3, color = "#e67e22", alpha = 0.7) +
+      geom_smooth(method = "lm", se = TRUE, color = "#2c3e50",
+                  linetype = "dashed") +
+      scale_x_continuous(labels = percent_format()) +
+      labs(x = "% Emergent Incidents", y = "Avg Offload (min)") +
+      theme_minimal(base_size = 12)
+    ggplotly(p)
+  })
+
+  output$plt_dual_axis <- renderPlotly({
+    df <- usi_data %>% filter(!is.na(USI))
+
+    plot_ly(df, x = ~month) %>%
+      add_lines(y = ~USI, name = "USI",
+                line = list(color = "#e74c3c", width = 2.5)) %>%
+      add_lines(y = ~response_decimal, name = "Response (min)",
+                yaxis = "y2",
+                line = list(color = "#3498db", width = 2, dash = "dot")) %>%
+      layout(
+        yaxis  = list(title = "USI", side = "left", color = "#e74c3c"),
+        yaxis2 = list(title = "Response Time (min)", side = "right",
+                      overlaying = "y", color = "#3498db"),
+        legend = list(orientation = "h", y = -0.15),
+        hovermode = "x unified"
+      )
+  })
+
+  # -- TAB 10: Data Explorer -------------------------------------------------
+
+  output$dt_explorer <- renderDT({
+    df <- switch(input$ds_select,
+      "usi" = usi_data %>%
+        select(Month = month, USI, Risk = risk_level,
+               `Z: EMS` = z_ems_load, `Z: Response` = z_response_time,
+               `Z: Offload` = z_offload_delay,
+               Dispatches = ems_dispatches,
+               `Resp (min)` = response_decimal,
+               `Offload (min)` = avg_offload),
+
+      "incidents" = incidents %>%
+        select(Date = date, Type = Incident.Type, Priority,
+               Station = station_label, District, Shift, City) %>%
+        head(2000),
+
+      "offload" = offload %>%
+        select(Date = date, Hospital = hospital, ZIP = zip,
+               `Offload (min)` = offload_minutes,
+               Disposition, Gender, Priority) %>%
+        head(2000),
+
+      "cfs" = cfs %>%
+        select(DateTime = datetime, Nature = nature,
+               Source = callsource, Beat = beat,
+               Street = streetonly) %>%
+        head(2000),
+
+      "water" = water %>%
+        select(Date = date, Category = category, ZIP = zip,
+               Address = Formatted.Address) %>%
+        head(2000),
+
+      "station" = station_strain %>%
+        select(Month = month, Station = station_label,
+               Incidents = incidents, Emergent = emergent,
+               Strain = strain, Risk = risk_level),
+
+      "weekly" = weekly_incidents %>%
+        select(Week = week, Count = count,
+               `Roll Mean` = roll_mean, `Roll SD` = roll_sd,
+               `Z-Score` = z_score, Surge = surge)
+    )
+
+    datatable(df,
+              options = list(pageLength = 15, scrollX = TRUE),
+              filter = "top", rownames = FALSE) %>%
+      formatRound(intersect(
+        names(df),
+        c("USI","Z: EMS","Z: Response","Z: Offload","Strain",
+          "Resp (min)","Offload (min)","Roll Mean","Roll SD","Z-Score")
+      ), digits = 2)
+  })
+
+}
+
+# ============================================================================
+# Launch
+# ============================================================================
+shinyApp(ui, server)
