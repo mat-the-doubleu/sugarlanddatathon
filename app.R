@@ -307,6 +307,7 @@ weekly_incidents <- incidents %>%
     roll_mean = rollmean(count, k = ROLLING_WINDOW, fill = NA, align = "right"),
     roll_sd   = rollapply(count, width = ROLLING_WINDOW, FUN = sd,
                           fill = NA, align = "right"),
+
     z_score   = (count - roll_mean) / roll_sd,
     surge     = !is.na(z_score) & z_score > SURGE_SIGMA
   )
@@ -376,6 +377,46 @@ impact_excess_offload_hrs <- round(
   sum(pmax(offload$offload_minutes - 20, 0), na.rm = TRUE) / 60
 )
 
+# -- 30-Day USI Forecast (linear trend on last 6 months) ---------------------
+usi_for_forecast <- usi_data %>%
+  filter(!is.na(USI)) %>%
+  tail(6) %>%
+  mutate(t = as.numeric(month))
+
+forecast_fit <- lm(USI ~ t, data = usi_for_forecast)
+
+forecast_future <- data.frame(
+  t = as.numeric(max(usi_for_forecast$month) + months(1:2))
+) %>%
+  mutate(
+    month     = as.Date(t, origin = "1970-01-01"),
+    USI       = predict(forecast_fit, newdata = .),
+    risk_level = classify_risk(USI),
+    forecast  = TRUE
+  )
+
+usi_with_forecast <- usi_for_forecast %>%
+  mutate(forecast = FALSE) %>%
+  select(month, USI, risk_level, forecast) %>%
+  bind_rows(forecast_future %>% select(month, USI, risk_level, forecast))
+
+forecast_direction <- if (coef(forecast_fit)["t"] > 0.00001) "Rising" else
+                      if (coef(forecast_fit)["t"] < -0.00001) "Declining" else "Stable"
+
+forecast_next_usi  <- round(forecast_future$USI[1], 2)
+forecast_next_risk <- as.character(forecast_future$risk_level[1])
+
+# ZIP-level transport counts from offload data
+zip_transport <- offload %>%
+  filter(!is.na(zip)) %>%
+  group_by(zip_code = zip) %>%
+  summarise(
+    transports   = n(),
+    avg_offload  = round(mean(offload_minutes, na.rm = TRUE), 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(transports))
+
 
 # ============================================================================
 # UI
@@ -395,53 +436,71 @@ ui <- dashboardPage(
 
   # -- Sidebar ---------------------------------------------------------------
   dashboardSidebar(
-    width = 260,
+    width = 270,
+
+    # Audience selector -- the key UX innovation
+    div(
+      style = "padding: 14px 14px 4px; border-bottom: 1px solid #34495e;",
+      p(style = "color:#8fa8b8; font-size: 11px; margin: 0 0 8px; text-transform:uppercase;",
+        "I am looking at this as a..."),
+      radioButtons(
+        "audience",
+        label   = NULL,
+        choices = c(
+          "&#x1F3E0;  Resident"         = "resident",
+          "&#x1F4BC;  Business Owner"   = "business",
+          "&#x1F6A8;  City Staff / EM"  = "staff"
+        ),
+        selected = "staff",
+        width    = "100%"
+      ) %>% tagAppendAttributes(style = "color:#c5d2db; font-size:13px;")
+    ),
+
     sidebarMenu(
       id = "tabs",
-      menuItem("Strain Index (USI)",  tabName = "usi",
-               icon = icon("heartbeat"), badgeLabel = "core", badgeColor = "red"),
-      menuItem("Epidemic Curve",      tabName = "epicurve",
-               icon = icon("chart-area")),
-      menuItem("Operational Map",     tabName = "map",
+      # -- Core view
+      menuItem("Dashboard",          tabName = "usi",
+               icon = icon("tachometer-alt"),
+               badgeLabel = "START HERE", badgeColor = "red"),
+      menuItem("Incident Map",        tabName = "map",
                icon = icon("map-marked-alt")),
-      menuItem("Component Signals",   tabName = "components",
-               icon = icon("layer-group")),
-      menuItem("Spatial Hotspots",    tabName = "spatial",
-               icon = icon("fire")),
+      # -- Trends
+      menuItem("Trends & Signals",    tabName = "epicurve",
+               icon = icon("chart-area")),
       menuItem("Surge Detection",     tabName = "surge",
                icon = icon("exclamation-triangle")),
+      # -- Detail
       menuItem("Hospital Offload",    tabName = "hospital",
                icon = icon("hospital")),
       menuItem("Infrastructure Load", tabName = "infra",
                icon = icon("wrench")),
+      menuItem("Station Hotspots",    tabName = "spatial",
+               icon = icon("fire")),
+      # -- Deep-dive
       menuItem("Correlation Lab",     tabName = "correlation",
                icon = icon("project-diagram")),
       menuItem("Data Explorer",       tabName = "explorer",
                icon = icon("database")),
-      menuItem("About / Methodology", tabName = "about",
+      menuItem("About / Methods",     tabName = "about",
                icon = icon("info-circle"))
     ),
+
     hr(),
     div(
-      style = "padding: 10px 15px; color: #c5d2db; font-size: 12px; line-height: 1.7;",
+      style = "padding: 8px 14px; color: #c5d2db; font-size: 11.5px; line-height: 1.6;",
       HTML(paste0(
-        "<b style='color:#48cae4;font-size:12px;'>KEY FINDINGS</b><br>",
-        "<span style='color:#e74c3c;'>&#9679;</span> ",
+        "<b style='color:#48cae4;'>LIVE SNAPSHOT</b><br>",
+        "Trend: <b>", forecast_direction, "</b> &rarr; ",
+        "next month forecast <b>USI ", forecast_next_usi, 
+        " (", forecast_next_risk, ")</b><br><br>",
         format(impact_total_incidents, big.mark = ','),
-        " EMS incidents tracked<br>",
-        "<span style='color:#e67e22;'>&#9679;</span> ",
-        impact_surge_weeks, " surge weeks detected<br>",
-        "<span style='color:#f39c12;'>&#9679;</span> ",
-        impact_avg_offload, " min avg hospital offload<br>",
-        "<span style='color:#48cae4;'>&#9679;</span> ",
-        impact_pct_elevated, "% of months above baseline<br><br>",
-        "<b style='color:#48cae4;font-size:12px;'>INSPIRED BY</b><br>",
-        "Houston Wastewater Epidemiology Dashboard<br>",
-        "<span style='font-size:11px;color:#8fa8b8;'>",
-        "City of Houston &times; Rice Univ &times; Houston Health Dept</span>"
+        " incidents &bull; ",
+        impact_surge_weeks, " surge weeks &bull; ",
+        impact_avg_offload, " min avg offload"
       ))
     )
   ),
+
 
   # -- Body ------------------------------------------------------------------
   dashboardBody(
@@ -527,6 +586,50 @@ ui <- dashboardPage(
       .bg-yellow, .small-box.bg-yellow { background-color: #d4ac0d !important; }
       .small-box.bg-yellow .inner p,
       .small-box.bg-yellow .inner h3 { color: #fff !important; }
+
+      /* ---- Audience persona panels ---- */
+      .persona-card {
+        border-radius: 12px; padding: 20px 24px;
+        margin: 0 15px 15px 15px; width: 100%;
+      }
+      .persona-resident { background: #eaf4fb;
+        border-left: 6px solid #2980b9; color: #1a3a52; }
+      .persona-business { background: #fdf6ec;
+        border-left: 6px solid #d68910; color: #5a3a00; }
+      .persona-staff    { background: #f0f3f4;
+        border-left: 6px solid #2c3e50; color: #1a2530; }
+      .persona-card h3  { margin-top:0; font-size:18px; font-weight:800; }
+      .persona-card .pq { font-size:15px; font-weight:600; margin-bottom:10px; }
+      .persona-card p   { font-size:13.5px; margin-bottom: 6px; line-height:1.65; }
+      .persona-card .tag {
+        display: inline-block; border-radius: 20px;
+        padding: 2px 11px; font-size: 12px; font-weight: 700;
+        margin: 2px 4px 2px 0;
+      }
+      .tag-green  { background:#d5f5e3; color:#1d6e3a; }
+      .tag-yellow { background:#fef9e7; color:#7d6608; border:1px solid #d4ac0d; }
+      .tag-red    { background:#fdedec; color:#922b21; }
+
+      /* ---- Forecast box ---- */
+      .forecast-box {
+        border-radius: 10px; padding: 14px 20px;
+        margin: 4px 0; background: #fafbfc;
+        border: 1.5px dashed #aab8c2;
+      }
+      .forecast-box .fc-label {
+        font-size: 11px; text-transform: uppercase;
+        color: #8a9bab; letter-spacing: 0.5px; margin-bottom: 2px;
+      }
+      .forecast-box .fc-value {
+        font-size: 28px; font-weight: 800; line-height: 1.1;
+      }
+      .forecast-box .fc-note {
+        font-size: 11.5px; color: #7a8d9c; margin-top: 4px; font-style: italic;
+      }
+
+      /* ---- Sidebar radio tweaks for audience selector ---- */
+      .shiny-input-container label { color: #c5d2db !important; }
+      .radio label { font-size: 13px !important; }
     "))),
 
     tabItems(
@@ -537,23 +640,8 @@ ui <- dashboardPage(
       tabItem(
         tabName = "usi",
 
-        fluidRow(
-          div(class = "epi-note",
-            HTML("
-              <h4>&#x1F50D; Urban Strain Index &mdash; The Composite Signal</h4>
-              <p>Just as wastewater viral-RNA concentrations act as a
-              <b>leading indicator</b> of community infection, the
-              <b>Urban Strain Index (USI)</b> aggregates operational
-              'loads'&mdash;EMS call volume, response-time delays, and
-              hospital offload times&mdash;into a single composite
-              signal. <b>Think of it as a Ct value for municipal
-              operations:</b> a rising USI means the system is under
-              increasing strain, even if no single metric has
-              breached a threshold.</p>
-              <p><code>USI = 0.40 &times; EMS-load(z) + 0.35 &times;
-              response-time(z) + 0.25 &times; offload-delay(z)</code></p>
-            "))
-        ),
+        # Audience-specific intro panel
+        fluidRow(uiOutput("audience_view")),
 
         fluidRow(
           valueBoxOutput("vb_current_usi",     width = 3),
@@ -605,6 +693,18 @@ ui <- dashboardPage(
           box(title = "Risk Heat-Calendar",
               status = "warning", solidHeader = TRUE, width = 6,
               plotlyOutput("plt_risk_calendar", height = "360px"))
+        ),
+
+        # 30-day forecast strip
+        fluidRow(
+          box(
+            title = "30-Day Strain Forecast (Linear Trend Projection)",
+            status = "primary", solidHeader = FALSE, width = 12,
+            plotlyOutput("plt_forecast", height = "220px"),
+            HTML("<small>Dashed line = model projection based on last 6 months.
+              Shaded band = \u00b11 standard error. For planning only &mdash;
+              actual conditions depend on weather, events, and staffing.</small>")
+          )
         )
       ),
 
@@ -1175,6 +1275,150 @@ ui <- dashboardPage(
 # ============================================================================
 
 server <- function(input, output, session) {
+
+  # -- Audience View Panel ---------------------------------------------------
+
+  output$audience_view <- renderUI({
+    aud    <- input$audience
+    latest <- tail(usi_data %>% filter(!is.na(USI)), 1)
+    level  <- as.character(latest$risk_level)
+    usi_v  <- round(latest$USI, 2)
+
+    status_tag <- switch(level,
+      "Normal"   = "<span class='tag tag-green'>&#x2705; Normal</span>",
+      "Elevated" = "<span class='tag tag-yellow'>&#x26A0; Elevated</span>",
+      "High"     = "<span class='tag tag-red'>&#x1F7E0; High Strain</span>",
+      "<span class='tag tag-red'>&#x1F534; CRITICAL</span>"
+    )
+
+    if (aud == "resident") {
+      div(class = "persona-card persona-resident",
+        HTML(paste0(
+          "<h3>&#x1F3E0; For Residents</h3>",
+          "<p class='pq'>Is emergency help coming fast enough in Sugar Land?</p>",
+          "<p>Right now, the city's emergency system is rated: ", status_tag,
+          " (USI = ", usi_v, "). The <b>average EMS response time is ",
+          impact_avg_response, " minutes</b>. For cardiac arrest, every minute",
+          " without treatment reduces survival chances by ~10%.</p>",
+          "<p>During the busiest recorded month, response time reached ",
+          "<b>", impact_peak_response, " minutes</b> &mdash; ",
+          round(impact_peak_response - impact_avg_response, 1),
+          " minutes slower than average. Trend next month: <b>",
+          forecast_direction, " (forecast USI ", forecast_next_usi, 
+          ", ", forecast_next_risk, ")</b>.</p>",
+          "<p><b>What you can do:</b> Know your nearest fire station.",
+          " If you call 911 and the line is busy, ambulances near you",
+          " may already be at a hospital. In a life-threatening emergency,",
+          " don't wait &mdash; have a neighbor drive you if response is delayed.</p>"
+        ))
+      )
+    } else if (aud == "business") {
+      top_zip <- if (nrow(zip_transport) > 0) zip_transport$zip_code[1] else "N/A"
+      top_zip_n <- if (nrow(zip_transport) > 0)
+        format(zip_transport$transports[1], big.mark = ",") else "N/A"
+      div(class = "persona-card persona-business",
+        HTML(paste0(
+          "<h3>&#x1F4BC; For Business Owners</h3>",
+          "<p class='pq'>How does city infrastructure strain affect operations in my area?</p>",
+          "<p>Current system status: ", status_tag, " (USI = ", usi_v, ").",
+          " High strain periods correlate with longer emergency response",
+          " windows and higher rates of infrastructure service requests.",
+          " The most transport-heavy ZIP in the dataset is <b>", top_zip,
+          "</b> with ", top_zip_n, " ambulance transports.</p>",
+          "<p>The city's infrastructure logged <b>",
+          format(nrow(water_util), big.mark = ','),
+          " water/utility service requests</b> in the tracked period.",
+          " Surge periods mean city crews are stretched across emergency",
+          " calls <i>and</i> infrastructure maintenance simultaneously.</p>",
+          "<p><b>Planning tip:</b> The system tends to peak in summer months",
+          " (heat + storms). If your business depends on city response",
+          " (water, roads, emergency services), schedule critical operations",
+          " outside historically high-strain windows. See the",
+          " <b>Infrastructure Load</b> tab for monthly patterns.</p>"
+        ))
+      )
+    } else {
+      div(class = "persona-card persona-staff",
+        HTML(paste0(
+          "<h3>&#x1F6A8; For City Staff &amp; Emergency Managers</h3>",
+          "<p class='pq'>Where should we focus resources, and when is a surge coming?</p>",
+          "<p>Current USI: <b>", usi_v, "</b> &mdash; ", status_tag,
+          ". Trend: <b>", forecast_direction,
+          "</b>. Next-month forecast: USI <b>", forecast_next_usi,
+          "</b> (<b>", forecast_next_risk, "</b>).</p>",
+          "<p>Key bottlenecks identified in this dataset:<br>",
+          "&bull; <b>", impact_excess_offload_hrs,
+          " ambulance-hours lost</b> to hospital offload delays above the 20-min",
+          " NAEMSP benchmark &mdash; that is capacity removed from the field.<br>",
+          "&bull; <b>", impact_surge_weeks, " surge weeks</b> (",
+          round(100 * impact_surge_weeks / impact_total_weeks), "%) hit the",
+          " 2&#x03C3; threshold with <i>no early warning</i> from any existing system.<br>",
+          "&bull; Busiest station: <b>", impact_top_station$station_label[1],
+          "</b> with ", format(impact_top_station$total_incidents[1], big.mark = ','),
+          " incidents.</p>",
+          "<p>Scroll down for the recommended action for the current risk level.",
+          " See <b>Surge Detection</b> for the full statistical process control",
+          " analysis, and <b>Correlation Lab</b> for cross-signal dependencies.</p>"
+        ))
+      )
+    }
+  })
+
+  # -- 30-Day Forecast Plot --------------------------------------------------
+
+  output$plt_forecast <- renderPlotly({
+    df_hist <- usi_with_forecast %>% filter(!forecast)
+    df_pred <- usi_with_forecast %>% filter(forecast)
+
+    # 1-SE band from lm
+    pred_se <- predict(forecast_fit,
+      newdata = data.frame(t = as.numeric(df_pred$month)),
+      se.fit  = TRUE)
+    df_pred$upper <- pmin(pred_se$fit + pred_se$se.fit, 3)
+    df_pred$lower <- pred_se$fit - pred_se$se.fit
+
+    p <- plot_ly() %>%
+      add_ribbons(
+        data = df_pred,
+        x = ~month, ymin = ~lower, ymax = ~upper,
+        fillcolor = "rgba(52,152,219,0.15)",
+        line = list(color = "transparent"),
+        name = "Forecast range", showlegend = FALSE
+      ) %>%
+      add_lines(
+        data = df_hist,
+        x = ~month, y = ~USI,
+        line = list(color = "#2c3e50", width = 2.5),
+        name = "Actual USI"
+      ) %>%
+      add_lines(
+        data = df_pred,
+        x = ~month, y = ~USI,
+        line = list(color = "#3498db", width = 2, dash = "dot"),
+        name = "Forecast"
+      ) %>%
+      add_segments(
+        x = min(df_hist$month), xend = max(df_pred$month),
+        y = THRESH_CRITICAL, yend = THRESH_CRITICAL,
+        line = list(color = "#e74c3c", width = 1, dash = "dash"),
+        name = "Critical", showlegend = FALSE
+      ) %>%
+      add_segments(
+        x = min(df_hist$month), xend = max(df_pred$month),
+        y = THRESH_HIGH, yend = THRESH_HIGH,
+        line = list(color = "#e67e22", width = 1, dash = "dash"),
+        name = "High", showlegend = FALSE
+      ) %>%
+      layout(
+        xaxis = list(title = ""),
+        yaxis = list(title = "USI", zeroline = TRUE,
+                     zerolinecolor = "#27ae60", zerolinewidth = 1.5),
+        legend = list(orientation = "h"),
+        margin = list(t = 10, b = 30)
+      ) %>%
+      config(displayModeBar = FALSE)
+    p
+  })
 
   # -- Impact Stat Cards -------------------------------------------------------
 
