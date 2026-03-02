@@ -1,6 +1,6 @@
 # 🏙️ Sugar Land Operational Surveillance Dashboard
 
-**Live Demo:** https://matthewchen3241.shinyapps.io/sugar-land-surveillance/
+**Live Demo:** https://matthewchen3241.shinyapps.io/dataday/
 
 > *"If wastewater surveillance detects viral signals before clinical cases spike, what municipal datasets can act as complementary early-warning signals of community strain on public services?"*
 
