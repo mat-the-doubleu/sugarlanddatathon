@@ -84,23 +84,6 @@ All data from [data.sugarlandtx.gov](https://data.sugarlandtx.gov):
 
 ---
 
-## 🚀 Recommended Real-Time / Additional Datasets
-
-### Real-Time Feeds Available Now
-- **[Texas DSHS Flu Surveillance](https://www.dshs.texas.gov/IDCU/disease/influenza/surveillance/)** — weekly ILI rates for Sugar Land's region
-- **[Weather API (OpenWeatherMap)](https://openweathermap.org/api)** — real-time temp/heat index (EMS calls spike on extreme heat days)
-- **[TxDOT Traffic Counts](https://www.txdot.gov/data-maps/roadway-inventory.html)** — hourly traffic volume on key Sugar Land corridors
-
-### High-Impact Additional Datasets
-1. **Crime / Police Reports (multi-year)** — extend CFS beyond one month for trend analysis
-2. **Building Permits & Development Activity** — population-growth pressure on emergency services
-3. **Code Enforcement Complaints** — infrastructure decay proxy signal
-4. **Census Tract Population (ACS)** — per-capita normalization
-5. **311 Non-Emergency Service Requests** — broad community demand signal
-6. **TX DSHS COVID/Flu Active Surveillance** — direct health signal for cross-correlation
-
----
-
 ## 🛠️ Tech Stack
 
 - **R Shiny** + **shinydashboard** — UI framework
